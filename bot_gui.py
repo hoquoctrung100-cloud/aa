@@ -16,7 +16,9 @@ from PIL import Image, ImageTk
 import pydirectinput
 import pygetwindow as gw
 
+# Tắt delay mặc định 0.1s của pydirectinput để nhả/nhấn phím chính xác từng mili-giây
 pydirectinput.FAILSAFE = False
+pydirectinput.PAUSE = 0.0
 
 # Bật DPI Awareness trên Windows để tọa độ pixel khớp 100% ở mọi mức Scale (100%/125%/150%)
 try:
@@ -31,15 +33,12 @@ except Exception:
 SO_HANG = 15  # Trục ngang X: Hàng 1 -> 15
 SO_COT = 13   # Trục dọc Y: Cột 1 -> 13
 
-# Thông số chuẩn trên vùng Client 1024x768 (15 ô * 51.0px = 765px, 13 ô * 48.0px = 624px)
-BASE_CLIENT_W = 1024.0
-BASE_CLIENT_H = 768.0
 DEFAULT_ORIGIN_X = 26.0
 DEFAULT_ORIGIN_Y = 89.0
 DEFAULT_CELL_W = 51.0
 DEFAULT_CELL_H = 48.0
 
-# Lề hiển thị thêm xung quanh bàn cờ trên khung xem trước để dễ căn chỉnh 4 cạnh
+# Lề hiển thị thêm xung quanh bàn cờ trên khung xem trước
 PREVIEW_PAD_PX = 36
 
 PW_RENDERFULLCONTENT = 0x00000002
@@ -236,15 +235,20 @@ def safe_crop_with_pad(img, x, y, w, h):
     return canvas
 
 
-def safe_activate_window(win):
+def ensure_window_focused(win):
+    """Chỉ focus cửa sổ game khi thực sự chưa ở foreground, tránh spam Alt key."""
     if win is None:
         return
     try:
+        hwnd = getattr(win, "_hWnd", None)
         if win.isMinimized:
             win.restore()
-        active = gw.getActiveWindow()
-        if active is None or getattr(active, "_hWnd", None) != getattr(win, "_hWnd", None):
-            win.activate()
+            time.sleep(0.05)
+        fg = ctypes.windll.user32.GetForegroundWindow()
+        if hwnd and fg != hwnd:
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            if ctypes.windll.user32.GetForegroundWindow() != hwnd:
+                win.activate()
     except Exception:
         pass
 
@@ -265,8 +269,13 @@ class SacNuocBotApp:
         self.map_grid = create_empty_grid()
 
         self.held_keys = set()
+        self.active_move_key = None
         self.last_action_time = 0.0
         self.action_count = 0
+
+        # Bộ nhớ vị trí gần nhất để không bị ngắt quãng khi nhân vật đang bước đi
+        self.last_valid_player = None  # (pos, foot_px, timestamp)
+        self.last_valid_bot = None     # (pos, foot_px, timestamp)
 
         self.window_map = {}
         self.selected_hwnd = None
@@ -284,7 +293,7 @@ class SacNuocBotApp:
         self.drag_mode = None
         self.drag_start_px = (0, 0)
         self.drag_init_vals = (0.0, 0.0, 0.0, 0.0)
-        self.paint_value = None  # 1: tô vật cản, 0: xóa vật cản khi kéo chuột
+        self.paint_value = None
         self.last_painted_cell = None
         self.two_click_step = 0
         self.two_click_pt1_client = None
@@ -307,10 +316,10 @@ class SacNuocBotApp:
 
         self.selected_win_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="auto_move")
-        self.canvas_tool_var = tk.StringVar(value="obstacle")  # Mặc định sẵn sàng đánh dấu vật cản
+        self.canvas_tool_var = tk.StringVar(value="obstacle")
         self.pierce_window_var = tk.BooleanVar(value=True)
         self.freeze_bg_var = tk.BooleanVar(value=False)
-        self.threshold_var = tk.DoubleVar(value=0.62)
+        self.threshold_var = tk.DoubleVar(value=0.55)
         self.player_offset_var = tk.IntVar(value=20)
         self.bot_offset_var = tk.IntVar(value=18)
         self.show_obstacles_var = tk.BooleanVar(value=True)
@@ -363,7 +372,7 @@ class SacNuocBotApp:
                 self.cell_h_var.set(round(float(data["cell_h"]), 2))
             self.player_offset_var.set(int(data.get("player_offset", 20)))
             self.bot_offset_var.set(int(data.get("bot_offset", 18)))
-            self.threshold_var.set(float(data.get("threshold", 0.62)))
+            self.threshold_var.set(float(data.get("threshold", 0.55)))
             self.center_align_var.set(bool(data.get("center_align", True)))
 
             saved_grid = data.get("map_grid")
@@ -853,7 +862,7 @@ class SacNuocBotApp:
 
         ttk.Label(tune_row, text="Khớp:").pack(side=tk.LEFT)
         tk.Spinbox(
-            tune_row, from_=0.45, to=0.95, increment=0.02, format="%.2f", textvariable=self.threshold_var,
+            tune_row, from_=0.35, to=0.95, increment=0.02, format="%.2f", textvariable=self.threshold_var,
             width=5, bg="#1e222a", fg="#ffffff"
         ).pack(side=tk.LEFT, padx=(2, 10))
 
@@ -1080,7 +1089,6 @@ class SacNuocBotApp:
 
         mode = self.canvas_tool_var.get()
 
-        # 1. Chế độ chấm 2 góc bản đồ
         if mode == "two_click":
             client_pt = self._canvas_to_client_xy(event.x, event.y, tf)
             if self.two_click_step == 1:
@@ -1116,7 +1124,6 @@ class SacNuocBotApp:
                 )
             return
 
-        # 2. Chế độ đánh dấu vật cản (click hoặc kéo tô)
         if mode == "obstacle":
             cell = self._canvas_to_cell(event.x, event.y, tf)
             if cell is not None:
@@ -1128,7 +1135,6 @@ class SacNuocBotApp:
                 self._set_obstacle_cell(cell, self.paint_value)
             return
 
-        # 3. Chế độ kéo 4 cạnh hoặc dời toàn bộ lưới
         zone, _ = self._detect_drag_zone(event.x, event.y, tf)
         self.drag_mode = zone
         self.drag_start_px = (event.x, event.y)
@@ -1292,6 +1298,8 @@ class SacNuocBotApp:
             self.stop_bot()
 
     def _press_key_safely(self, key):
+        if not key:
+            return
         try:
             self.held_keys.add(key)
             pydirectinput.keyDown(key)
@@ -1299,6 +1307,8 @@ class SacNuocBotApp:
             pass
 
     def _release_key_safely(self, key):
+        if not key:
+            return
         try:
             pydirectinput.keyUp(key)
         except Exception:
@@ -1306,7 +1316,20 @@ class SacNuocBotApp:
         finally:
             self.held_keys.discard(key)
 
+    def _set_move_direction(self, new_dir):
+        """Giữ liên tục phím hướng nếu đi thẳng, chỉ đổi phím khi đổi hướng hoặc dừng."""
+        if self.active_move_key == new_dir:
+            if new_dir and new_dir not in self.held_keys:
+                self._press_key_safely(new_dir)
+            return
+        if self.active_move_key:
+            self._release_key_safely(self.active_move_key)
+        self.active_move_key = new_dir
+        if new_dir:
+            self._press_key_safely(new_dir)
+
     def release_all_held_keys(self):
+        self.active_move_key = None
         for k in list(self.held_keys) + ["up", "down", "left", "right"]:
             try:
                 pydirectinput.keyUp(k)
@@ -1319,7 +1342,8 @@ class SacNuocBotApp:
         if not keys:
             return False
 
-        safe_activate_window(win)
+        self._set_move_direction(None)
+        ensure_window_focused(win)
         if is_test:
             time.sleep(0.15)
 
@@ -1405,6 +1429,8 @@ class SacNuocBotApp:
         self.selected_hwnd = self.window_map.get(label)
         self.freeze_bg_var.set(False)
         self.frozen_client_bgr = None
+        self.last_valid_player = None
+        self.last_valid_bot = None
         self._update_selected_window_status()
 
     def _find_game_window(self):
@@ -1492,11 +1518,13 @@ class SacNuocBotApp:
             if kind == "player":
                 self.player_tpl = img
                 self.player_path = path
+                self.last_valid_player = None
                 self.lbl_player_thumb.configure(image=tk_thumb, text="", width=36, height=36)
                 self.lbl_player_thumb.image = tk_thumb
             else:
                 self.bot_tpl = img
                 self.bot_path = path
+                self.last_valid_bot = None
                 self.lbl_bot_thumb.configure(image=tk_thumb, text="", width=36, height=36)
                 self.lbl_bot_thumb.image = tk_thumb
 
@@ -1521,12 +1549,6 @@ class SacNuocBotApp:
 
     # ================= TÌM ĐƯỜNG THÔNG MINH TRÁNH VẬT CẢN & ÍT GÓC CUA =================
     def _find_safe_path(self, grid, start, goal):
-        """
-        Dijkstra tối ưu 3 tiêu chí theo thứ tự ưu tiên:
-        1. Ít bước đi nhất (1.0 / bước)
-        2. Ít rẽ góc 90 độ nhất (+0.12 khi đổi hướng -> đi thẳng hành lang, hạn chế kẹt góc)
-        3. Cách xa vật cản xung quanh (+0.04 cho mỗi ô vật cản kề bên -> đi giữa đường thoáng)
-        """
         if not start or not goal:
             return []
         if start == goal:
@@ -1541,7 +1563,6 @@ class SacNuocBotApp:
                         cnt += 1
             return cnt
 
-        # State: (cost, tie_breaker, h, c, prev_dir, path)
         pq = [(0.0, 0, start[0], start[1], None, [start])]
         best_cost = {(start[0], start[1], None): 0.0}
         step_idx = 0
@@ -1568,6 +1589,71 @@ class SacNuocBotApp:
                             heapq.heappush(pq, (new_cost, step_idx, nh, nc, d_name, path + [(nh, nc)]))
         return []
 
+    # ================= NHẬN DIỆN VỊ TRÍ BỀN VỮNG QUA NHIỀU LOẠI NỀN =================
+    def _find_entity(self, board_img, template, foot_offset_y, tile_w, tile_h, threshold, last_valid=None):
+        """
+        Kết hợp:
+        1. Khớp toàn bộ ảnh mẫu (full template)
+        2. Khớp vùng lõi trung tâm 68% của ảnh mẫu (core template) để loại bỏ phần nền gạch xung quanh nhân vật
+        3. Tìm kiếm cục bộ quanh vị trí gần nhất khi nhân vật đang bước đi (giảm ngưỡng nhẹ 0.10)
+        """
+        if template is None:
+            return None, None, 0.0
+        th, tw = template.shape[:2]
+        bh, bw = board_img.shape[:2]
+        if th >= bh or tw >= bw:
+            return None, None, 0.0
+
+        # 1. Khớp toàn ảnh mẫu
+        res_full = cv2.matchTemplate(board_img, template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res_full)
+        best_cx = max_loc[0] + tw / 2.0
+        best_cy = max_loc[1] + th / 2.0
+
+        # 2. Khớp phần lõi nhân vật (bỏ bớt viền nền gạch dễ đổi màu khi di chuyển)
+        if tw >= 16 and th >= 16:
+            mx = max(2, int(tw * 0.16))
+            my = max(2, int(th * 0.16))
+            core_tpl = template[my : th - my, mx : tw - mx]
+            if core_tpl.shape[0] >= 8 and core_tpl.shape[1] >= 8:
+                res_core = cv2.matchTemplate(board_img, core_tpl, cv2.TM_CCOEFF_NORMED)
+                _, core_val, _, core_loc = cv2.minMaxLoc(res_core)
+                if core_val > max_val:
+                    max_val = core_val
+                    best_cx = core_loc[0] + mx + core_tpl.shape[1] / 2.0
+                    best_cy = core_loc[1] + my + core_tpl.shape[0] / 2.0
+
+        eff_threshold = threshold
+
+        # 3. Nếu vừa mới thấy ở frame trước (< 0.5s), ưu tiên vùng bán kính 2.5 ô quanh vị trí cũ
+        if max_val < threshold and last_valid is not None:
+            _, prev_px, prev_t = last_valid
+            if prev_px is not None and (time.time() - prev_t) <= 0.50:
+                rad_x = int(tile_w * 2.5)
+                rad_y = int(tile_h * 2.5)
+                rx1 = max(0, int(prev_px[0] - rad_x))
+                ry1 = max(0, int(prev_px[1] - rad_y - foot_offset_y))
+                rx2 = min(bw, int(prev_px[0] + rad_x))
+                ry2 = min(bh, int(prev_px[1] + rad_y - foot_offset_y))
+                if (rx2 - rx1) > tw and (ry2 - ry1) > th:
+                    roi = board_img[ry1:ry2, rx1:rx2]
+                    res_local = cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED)
+                    _, loc_val, _, loc_pt = cv2.minMaxLoc(res_local)
+                    if loc_val > max_val:
+                        max_val = loc_val
+                        best_cx = rx1 + loc_pt[0] + tw / 2.0
+                        best_cy = ry1 + loc_pt[1] + th / 2.0
+                    eff_threshold = max(0.40, threshold - 0.10)
+
+        if max_val < eff_threshold:
+            return None, None, float(max_val)
+
+        foot_x = int(round(best_cx))
+        foot_y = int(round(best_cy + foot_offset_y))
+        hang = max(1, min(SO_HANG, int(foot_x // tile_w) + 1))
+        cot = max(1, min(SO_COT, int(foot_y // tile_h) + 1))
+        return (hang, cot), (foot_x, foot_y), float(max_val)
+
     # ================= PHÂN TÍCH KHUNG HÌNH & VẼ LƯỚI =================
     def _analyze_client_frame(self, client_bgr):
         ox, oy, tile_w, tile_h = self._get_grid_params()
@@ -1580,8 +1666,23 @@ class SacNuocBotApp:
         p_off = self.player_offset_var.get()
         b_off = self.bot_offset_var.get()
 
-        p_pos, p_px, p_conf = self._find_entity(board_img, self.player_tpl, p_off, tile_w, tile_h, thresh)
-        b_pos, b_px, b_conf = self._find_entity(board_img, self.bot_tpl, b_off, tile_w, tile_h, thresh)
+        p_pos, p_px, p_conf = self._find_entity(
+            board_img, self.player_tpl, p_off, tile_w, tile_h, thresh, self.last_valid_player
+        )
+        b_pos, b_px, b_conf = self._find_entity(
+            board_img, self.bot_tpl, b_off, tile_w, tile_h, thresh, self.last_valid_bot
+        )
+
+        now = time.time()
+        if p_pos is not None:
+            self.last_valid_player = (p_pos, p_px, now)
+        elif self.last_valid_player is not None and (now - self.last_valid_player[2]) <= 0.35:
+            p_pos, p_px, _ = self.last_valid_player
+
+        if b_pos is not None:
+            self.last_valid_bot = (b_pos, b_px, now)
+        elif self.last_valid_bot is not None and (now - self.last_valid_bot[2]) <= 0.45:
+            b_pos, b_px, _ = self.last_valid_bot
 
         with self.lock:
             grid_copy = [r[:] for r in self.map_grid]
@@ -1592,7 +1693,6 @@ class SacNuocBotApp:
         pad = PREVIEW_PAD_PX
         vis = safe_crop_with_pad(client_bgr, ox - pad, oy - pad, board_w + pad * 2, board_h + pad * 2)
 
-        # Tô mờ màu đỏ lên các ô vật cản để nhìn rõ vùng cấm đi
         if self.show_obstacles_var.get():
             overlay = vis.copy()
             has_obs = False
@@ -1646,7 +1746,7 @@ class SacNuocBotApp:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 255), 2,
             )
 
-        return vis, p_pos, b_pos, p_conf, b_conf, path, next_key
+        return vis, p_pos, p_px, b_pos, p_conf, b_conf, path, next_key
 
     def _render_from_current_frame(self):
         src_bgr = None
@@ -1657,13 +1757,17 @@ class SacNuocBotApp:
         else:
             src_bgr = np.full((768, 1024, 3), 30, dtype=np.uint8)
 
-        vis, p_pos, b_pos, p_conf, b_conf, _, _ = self._analyze_client_frame(src_bgr)
+        vis, p_pos, _, b_pos, p_conf, b_conf, _, _ = self._analyze_client_frame(src_bgr)
         rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         self._draw_canvas_with_rulers(rgb_vis)
         if p_pos:
             self.lbl_player_pos.configure(text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(p_conf*100)}%)")
+        else:
+            self.lbl_player_pos.configure(text=f"NV: Không thấy ({int(p_conf*100)}%)")
         if b_pos:
             self.lbl_bot_pos.configure(text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(b_conf*100)}%)")
+        else:
+            self.lbl_bot_pos.configure(text=f"Bot: Không thấy ({int(b_conf*100)}%)")
 
     def _idle_preview_loop(self):
         if not self.running:
@@ -1680,7 +1784,7 @@ class SacNuocBotApp:
                         pass
         self.root.after(160, self._idle_preview_loop)
 
-    # ================= ĐIỀU KHIỂN DI CHUYỂN CHỐNG DÍNH VẬT CẢN =================
+    # ================= ĐIỀU KHIỂN DI CHUYỂN LIÊN TỤC & CHỐNG DÍNH VẬT CẢN =================
     def start_bot(self):
         if self.running:
             return
@@ -1696,8 +1800,10 @@ class SacNuocBotApp:
             return
 
         self.freeze_bg_var.set(False)
+        self.last_valid_player = None
+        self.last_valid_bot = None
         if self.mode_var.get() == "auto_move":
-            safe_activate_window(win)
+            ensure_window_focused(win)
 
         self.running = True
         self.last_action_time = 0.0
@@ -1715,25 +1821,6 @@ class SacNuocBotApp:
         self.btn_stop.configure(state=tk.DISABLED)
         self.cbo_windows.configure(state="readonly")
         self.lbl_footer.configure(text="Đã dừng hoạt động và nhả toàn bộ phím điều khiển.", fg="#abb2bf")
-
-    def _find_entity(self, board_img, template, foot_offset_y, tile_w, tile_h, threshold):
-        if template is None:
-            return None, None, 0.0
-        th, tw = template.shape[:2]
-        bh, bw = board_img.shape[:2]
-        if th >= bh or tw >= bw:
-            return None, None, 0.0
-
-        res = cv2.matchTemplate(board_img, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val < threshold:
-            return None, None, float(max_val)
-
-        foot_x = max_loc[0] + tw // 2
-        foot_y = max_loc[1] + th // 2 + foot_offset_y
-        hang = max(1, min(SO_HANG, int(foot_x // tile_w) + 1))
-        cot = max(1, min(SO_COT, int(foot_y // tile_h) + 1))
-        return (hang, cot), (foot_x, foot_y), float(max_val)
 
     def _get_dir_key(self, curr, nxt):
         dh = nxt[0] - curr[0]
@@ -1761,15 +1848,20 @@ class SacNuocBotApp:
         client_bgr = self._grab_client_bgr(win, sct)
         board_img = safe_crop_with_pad(client_bgr, ox, oy, tile_w * SO_HANG, tile_h * SO_COT)
         pos, foot_px, conf = self._find_entity(
-            board_img, self.player_tpl, self.player_offset_var.get(), tile_w, tile_h, self.threshold_var.get()
+            board_img,
+            self.player_tpl,
+            self.player_offset_var.get(),
+            tile_w,
+            tile_h,
+            self.threshold_var.get(),
+            self.last_valid_player,
         )
+        if pos is not None:
+            self.last_valid_player = (pos, foot_px, time.time())
         return pos, foot_px, tile_w, tile_h
 
-    def _align_to_cell_center(self, win, sct, cell, axis="both", max_time=0.28):
-        """
-        Căn chân nhân vật vào đúng tâm ô hiện tại trước khi di chuyển hoặc rẽ góc 90°,
-        tránh tình trạng vai/chân nhân vật vướng mép thùng vật cản ở ô bên cạnh.
-        """
+    def _align_to_cell_center(self, win, sct, cell, axis="both", max_time=0.22):
+        """Căn tâm ô nhanh bằng xung phím ngắn 18ms (không còn delay 100ms của pydirectinput)."""
         start_t = time.time()
         while self.running and (time.time() - start_t < max_time):
             pos, foot_px, tile_w, tile_h = self._read_player_state(win, sct)
@@ -1782,103 +1874,56 @@ class SacNuocBotApp:
             dy = foot_px[1] - cy
 
             nudge_key = None
-            if axis in ("x", "both") and abs(dx) > tile_w * 0.14:
+            if axis in ("x", "both") and abs(dx) > tile_w * 0.16:
                 nudge_key = "left" if dx > 0 else "right"
-            elif axis in ("y", "both") and abs(dy) > tile_h * 0.14:
+            elif axis in ("y", "both") and abs(dy) > tile_h * 0.16:
                 nudge_key = "up" if dy > 0 else "down"
 
             if not nudge_key:
                 break
 
             self._press_key_safely(nudge_key)
-            time.sleep(0.022)
+            time.sleep(0.018)
             self._release_key_safely(nudge_key)
             time.sleep(0.015)
 
-    def _move_one_cell(self, sct, path, timeout=1.35):
-        if len(path) < 2:
-            return
-        win = self._find_game_window()
-        if not win:
-            return
-        safe_activate_window(win)
-
-        curr_pos, foot_px, tile_w, tile_h = self._read_player_state(win, sct)
-        if curr_pos is None:
-            return
-
-        target_cell = path[1]
-        if curr_pos == target_cell:
-            return
-
-        key = self._get_dir_key(curr_pos, target_cell)
-        if not key:
-            return
-
-        # Kiểm tra xem bước kế tiếp (path[1] -> path[2]) có rẽ góc 90 độ hay không
-        is_turning_next = False
-        if len(path) >= 3:
-            next_dir = self._get_dir_key(path[1], path[2])
-            if next_dir and next_dir != key:
-                is_turning_next = True
-
-        # 1. Trước khi đi ngang, căn trục dọc Y vào giữa hàng (và ngược lại) để không cạ tường
-        if self.center_align_var.get():
-            perp_axis = "y" if key in ("left", "right") else "x"
-            self._align_to_cell_center(win, sct, curr_pos, axis=perp_axis, max_time=0.22)
-
-        # Nếu sắp rẽ góc ở ô kế tiếp, đi sát tâm ô hơn (12%) để cua mượt không dính góc vật cản
-        stop_tol_ratio = 0.12 if is_turning_next else 0.22
-
-        self._press_key_safely(key)
-        start_t = time.time()
-        last_check_t = start_t
-        last_check_px = foot_px
-
-        try:
-            while self.running and (time.time() - start_t < timeout):
-                win = self._find_game_window()
-                if not win:
-                    break
-                pos, foot_px, tile_w, tile_h = self._read_player_state(win, sct)
-
-                if pos == target_cell and foot_px is not None:
-                    tx = (target_cell[0] - 0.5) * tile_w
-                    ty = (target_cell[1] - 0.5) * tile_h
-                    if abs(foot_px[0] - tx) <= tile_w * stop_tol_ratio and abs(foot_px[1] - ty) <= tile_h * stop_tol_ratio:
-                        break
-
-                # 2. Phát hiện đứng yên do kẹt mép vật cản (> 0.22s không nhúc nhích) -> tự nhả phím & căn lại tâm ô
-                now = time.time()
-                if foot_px is not None and last_check_px is not None and (now - last_check_t >= 0.22):
-                    moved_dist = abs(foot_px[0] - last_check_px[0]) + abs(foot_px[1] - last_check_px[1])
-                    if moved_dist < 2.0 and pos is not None:
-                        self._release_key_safely(key)
-                        with self.lock:
-                            self.shared_state["move_status"] = f"Tự gỡ kẹt góc tại H{pos[0]},C{pos[1]}..."
-                        self._align_to_cell_center(win, sct, pos, axis="both", max_time=0.28)
-                        self._press_key_safely(key)
-                    last_check_t = now
-                    last_check_px = foot_px
-
-                time.sleep(0.015)
-        finally:
-            self._release_key_safely(key)
+    def _has_crossed_cell_center(self, foot_px, target_cell, direction, tile_w, tile_h, tol_ratio=0.18):
+        """
+        Kiểm tra nhân vật đã tiến tới hoặc vừa vượt qua tâm ô mục tiêu theo hướng di chuyển chưa.
+        Dùng so sánh có hướng nên không bao giờ bị hụt nhịp nếu khung hình nhảy 5-8px.
+        """
+        tx = (target_cell[0] - 0.5) * tile_w
+        ty = (target_cell[1] - 0.5) * tile_h
+        if direction == "right":
+            return foot_px[0] >= tx - tile_w * tol_ratio
+        if direction == "left":
+            return foot_px[0] <= tx + tile_w * tol_ratio
+        if direction == "down":
+            return foot_px[1] >= ty - tile_h * tol_ratio
+        if direction == "up":
+            return foot_px[1] <= ty + tile_h * tol_ratio
+        return False
 
     def _bot_loop(self):
+        stuck_anchor_px = None
+        stuck_anchor_t = time.time()
+        stuck_recover_dir = 1
+
         with mss.mss() as sct:
             while self.running:
                 win = self._find_game_window()
                 if not win or win.isMinimized or win.width < 100 or win.height < 100:
+                    self._set_move_direction(None)
                     with self.lock:
                         self.shared_state["game_found"] = False
-                    time.sleep(0.2)
+                        self.shared_state["move_status"] = "Cửa sổ game bị thu nhỏ hoặc đóng"
+                    time.sleep(0.15)
                     continue
 
                 client_bgr = self._grab_client_bgr(win, sct)
                 self.last_client_bgr = client_bgr
                 ch, cw = client_bgr.shape[:2]
-                vis, p_pos, b_pos, p_conf, b_conf, path, next_key = self._analyze_client_frame(client_bgr)
+                vis, p_pos, p_px, b_pos, p_conf, b_conf, path, next_key = self._analyze_client_frame(client_bgr)
                 rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
 
                 with self.lock:
@@ -1893,30 +1938,115 @@ class SacNuocBotApp:
                     self.shared_state["next_dir"] = next_key
                     self.shared_state["preview_rgb"] = rgb_vis
 
-                if self.mode_var.get() == "auto_move" and p_pos and b_pos and self.running:
-                    if self._is_reached_bot(p_pos, b_pos):
-                        with self.lock:
-                            self.shared_state["move_status"] = "Đã tới vị trí Bot"
-                        if self.action_enabled_var.get():
-                            now = time.time()
-                            cooldown = max(0.1, float(self.action_cooldown_var.get()))
-                            if now - self.last_action_time >= cooldown:
-                                executed = self._execute_key_sequence(win, is_test=False)
-                                self.last_action_time = time.time()
-                                if executed and self.action_once_var.get():
-                                    self.root.after(0, self.stop_bot)
-                                    break
-                        time.sleep(0.05)
-                    elif len(path) > 1:
-                        with self.lock:
-                            self.shared_state["move_status"] = f"Đang đi tới H{path[1][0]},C{path[1][1]}"
-                        self._move_one_cell(sct, path)
-                    else:
-                        with self.lock:
-                            self.shared_state["move_status"] = "Bị chặn kín đường tới Bot!"
-                        time.sleep(0.08)
-                else:
+                if self.mode_var.get() != "auto_move":
+                    self._set_move_direction(None)
+                    time.sleep(0.04)
+                    continue
+
+                if not p_pos or not b_pos:
+                    self._set_move_direction(None)
+                    missing = []
+                    if not p_pos:
+                        missing.append(f"NV ({int(p_conf*100)}%)")
+                    if not b_pos:
+                        missing.append(f"Bot ({int(b_conf*100)}%)")
+                    with self.lock:
+                        self.shared_state["move_status"] = f"Tạm dừng: mất dấu {', '.join(missing)}"
+                    time.sleep(0.03)
+                    continue
+
+                # 1. Đã tới vị trí Bot -> dừng di chuyển & thực hiện chuỗi phím
+                if self._is_reached_bot(p_pos, b_pos):
+                    self._set_move_direction(None)
+                    stuck_anchor_px = None
+                    with self.lock:
+                        self.shared_state["move_status"] = "Đã tới vị trí Bot"
+                    if self.action_enabled_var.get():
+                        now = time.time()
+                        cooldown = max(0.1, float(self.action_cooldown_var.get()))
+                        if now - self.last_action_time >= cooldown:
+                            executed = self._execute_key_sequence(win, is_test=False)
+                            self.last_action_time = time.time()
+                            if executed and self.action_once_var.get():
+                                self.root.after(0, self.stop_bot)
+                                break
+                    time.sleep(0.04)
+                    continue
+
+                # 2. Không tìm thấy đường đi (bị vật cản chặn kín)
+                if len(path) < 2 or not next_key:
+                    self._set_move_direction(None)
+                    stuck_anchor_px = None
+                    with self.lock:
+                        self.shared_state["move_status"] = "Bị vật cản chặn kín đường tới Bot!"
                     time.sleep(0.05)
+                    continue
+
+                # 3. Di chuyển liên tục dọc hành lang, chỉ giảm tốc/căn tâm tại khúc cua 90 độ
+                ensure_window_focused(win)
+                _, _, tile_w, tile_h = self._get_grid_params()
+                target_cell = path[1]
+
+                # Kiểm tra xem tại target_cell có phải rẽ góc 90 độ không
+                is_turning_at_target = False
+                if len(path) >= 3:
+                    dir_after_target = self._get_dir_key(path[1], path[2])
+                    if dir_after_target and dir_after_target != next_key:
+                        is_turning_at_target = True
+
+                # Khi đổi hướng mới, căn nhẹ trục vuông góc để không cạ mép thùng
+                if self.active_move_key != next_key:
+                    self._set_move_direction(None)
+                    if self.center_align_var.get():
+                        perp_axis = "y" if next_key in ("left", "right") else "x"
+                        self._align_to_cell_center(win, sct, p_pos, axis=perp_axis, max_time=0.18)
+                    stuck_anchor_px = p_px
+                    stuck_anchor_t = time.time()
+
+                # Nếu đang tiến vào ô rẽ góc và đã chạm tâm ô đó -> nhả phím ngay để cua mượt
+                if (
+                    is_turning_at_target
+                    and self.active_move_key == next_key
+                    and p_px is not None
+                    and self._has_crossed_cell_center(p_px, target_cell, next_key, tile_w, tile_h, tol_ratio=0.18)
+                ):
+                    self._set_move_direction(None)
+                    time.sleep(0.015)
+                    continue
+
+                # Giữ phím di chuyển liên tục
+                self._set_move_direction(next_key)
+                with self.lock:
+                    turn_note = " (chuẩn bị rẽ)" if is_turning_at_target else ""
+                    self.shared_state["move_status"] = f"Đang đi tới H{target_cell[0]},C{target_cell[1]}{turn_note}"
+
+                # Kiểm tra kẹt vật cản (đứng yên > 0.32s dù đang giữ phím di chuyển)
+                now = time.time()
+                if p_px is not None:
+                    if stuck_anchor_px is None:
+                        stuck_anchor_px = p_px
+                        stuck_anchor_t = now
+                    else:
+                        moved_px = abs(p_px[0] - stuck_anchor_px[0]) + abs(p_px[1] - stuck_anchor_px[1])
+                        if moved_px >= 3.0:
+                            stuck_anchor_px = p_px
+                            stuck_anchor_t = now
+                        elif (now - stuck_anchor_t) >= 0.32:
+                            # Gỡ kẹt: nhả phím, căn tâm ô hoặc lách nhẹ vuông góc rồi đi tiếp
+                            self._set_move_direction(None)
+                            with self.lock:
+                                self.shared_state["move_status"] = f"Tự gỡ kẹt góc tại H{p_pos[0]},C{p_pos[1]}..."
+                            self._align_to_cell_center(win, sct, p_pos, axis="both", max_time=0.22)
+                            # Nếu căn tâm xong vẫn sát mép, nhích nhẹ 25ms theo trục vuông góc
+                            nudge = ("up" if stuck_recover_dir > 0 else "down") if next_key in ("left", "right") else ("left" if stuck_recover_dir > 0 else "right")
+                            stuck_recover_dir *= -1
+                            self._press_key_safely(nudge)
+                            time.sleep(0.025)
+                            self._release_key_safely(nudge)
+                            stuck_anchor_px = None
+                            stuck_anchor_t = time.time()
+
+                time.sleep(0.018)
 
         self.release_all_held_keys()
 
@@ -1950,14 +2080,14 @@ class SacNuocBotApp:
                     text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(st['player_conf']*100)}%)"
                 )
             else:
-                self.lbl_player_pos.configure(text="NV: Không tìm thấy mẫu")
+                self.lbl_player_pos.configure(text=f"NV: Mất dấu ({int(st['player_conf']*100)}%)")
 
             if b_pos:
                 self.lbl_bot_pos.configure(
                     text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(st['bot_conf']*100)}%)"
                 )
             else:
-                self.lbl_bot_pos.configure(text="Bot: Không tìm thấy mẫu")
+                self.lbl_bot_pos.configure(text=f"Bot: Mất dấu ({int(st['bot_conf']*100)}%)")
 
             path = st["path"]
             if p_pos and b_pos:
@@ -1971,7 +2101,7 @@ class SacNuocBotApp:
                 else:
                     self.lbl_path_info.configure(text="Lộ trình: Bị vật cản chặn kín đường tới Bot!")
             else:
-                self.lbl_path_info.configure(text="Lộ trình: Đang chờ nhận diện đủ cả 2...")
+                self.lbl_path_info.configure(text=f"Lộ trình: {st['move_status']}")
 
             if st["preview_rgb"] is not None:
                 self._draw_canvas_with_rulers(st["preview_rgb"])
