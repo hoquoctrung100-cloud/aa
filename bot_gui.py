@@ -31,11 +31,18 @@ except Exception:
 SO_HANG = 15  # Trục ngang X: Hàng 1 -> 15
 SO_COT = 13   # Trục dọc Y: Cột 1 -> 13
 
-# Tỉ lệ vùng sàn đấu bên trong vùng Client 1024x768 (15 ô * 51px = 765px, 13 ô * 48px = 624px)
-BOARD_X_RATIO = 26 / 1024
-BOARD_Y_RATIO = 89 / 768
-BOARD_W_RATIO = 765 / 1024
-BOARD_H_RATIO = 624 / 768
+# Thông số chuẩn trên vùng Client 1024x768 (15 ô * 51.0px = 765px, 13 ô * 48.0px = 624px)
+BASE_CLIENT_W = 1024.0
+BASE_CLIENT_H = 768.0
+DEFAULT_ORIGIN_X = 26.0
+DEFAULT_ORIGIN_Y = 89.0
+DEFAULT_CELL_W = 51.0
+DEFAULT_CELL_H = 48.0
+
+# Lề hiển thị thêm xung quanh bàn cờ trên khung xem trước để dễ căn chỉnh 4 cạnh
+PREVIEW_PAD_PX = 28
+
+PW_RENDERFULLCONTENT = 0x00000002
 
 DEFAULT_MAP_GRID = [
     # Hàng: 1  2  3  4  5  6  7  8  9 10 11 12 13 14 15
@@ -85,6 +92,22 @@ KEY_ALIAS_MAP = {
 }
 
 
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
 def normalize_key_name(raw):
     if not raw:
         return None
@@ -120,21 +143,113 @@ def load_image_unicode(filepath):
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
-def get_client_screen_rect(win):
-    """Lấy tọa độ vùng hiển thị thực bên trong cửa sổ game (bỏ qua thanh tiêu đề & viền Windows)."""
-    if win is None:
+def get_client_screen_rect(hwnd):
+    """Lấy tọa độ màn hình (x, y, w, h) của vùng Client bên trong cửa sổ hwnd."""
+    if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
         return None
-    hwnd = getattr(win, "_hWnd", None)
-    if hwnd:
-        rect = wintypes.RECT()
-        pt = wintypes.POINT(0, 0)
-        if ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(rect)):
-            if ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(pt)):
-                cw = rect.right - rect.left
-                ch = rect.bottom - rect.top
-                if cw > 100 and ch > 100:
-                    return (pt.x, pt.y, cw, ch)
-    return (win.left, win.top, win.width, win.height)
+    rect = wintypes.RECT()
+    pt = wintypes.POINT(0, 0)
+    if ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        if ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(pt)):
+            cw = rect.right - rect.left
+            ch = rect.bottom - rect.top
+            if cw > 100 and ch > 100:
+                return (pt.x, pt.y, cw, ch)
+    return None
+
+
+def capture_window_client_printwindow(hwnd):
+    """Chụp trực tiếp vùng Client của cửa sổ game bằng Win32 PrintWindow (không bị cửa sổ tool đè lên)."""
+    if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
+        return None
+    if ctypes.windll.user32.IsIconic(hwnd):
+        return None
+
+    win_rect = wintypes.RECT()
+    client_rect = wintypes.RECT()
+    pt_client = wintypes.POINT(0, 0)
+
+    if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
+        return None
+    if not ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+        return None
+    if not ctypes.windll.user32.ClientToScreen(hwnd, ctypes.byref(pt_client)):
+        return None
+
+    win_w = win_rect.right - win_rect.left
+    win_h = win_rect.bottom - win_rect.top
+    cli_w = client_rect.right - client_rect.left
+    cli_h = client_rect.bottom - client_rect.top
+
+    if win_w <= 0 or win_h <= 0 or cli_w <= 100 or cli_h <= 100:
+        return None
+
+    hwnd_dc = ctypes.windll.user32.GetWindowDC(hwnd)
+    if not hwnd_dc:
+        return None
+
+    mem_dc = ctypes.windll.gdi32.CreateCompatibleDC(hwnd_dc)
+    bmp = ctypes.windll.gdi32.CreateCompatibleBitmap(hwnd_dc, win_w, win_h)
+    old_obj = ctypes.windll.gdi32.SelectObject(mem_dc, bmp)
+
+    try:
+        ok = ctypes.windll.user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT)
+        if not ok:
+            ok = ctypes.windll.user32.PrintWindow(hwnd, mem_dc, 0)
+        if not ok:
+            return None
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = win_w
+        bmi.biHeight = -win_h
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = 0
+
+        buf = ctypes.create_string_buffer(win_w * win_h * 4)
+        bits = ctypes.windll.gdi32.GetDIBits(mem_dc, bmp, 0, win_h, buf, ctypes.byref(bmi), 0)
+        if not bits:
+            return None
+
+        img = np.frombuffer(buf, dtype=np.uint8).reshape((win_h, win_w, 4))[:, :, :3].copy()
+
+        off_x = max(0, pt_client.x - win_rect.left)
+        off_y = max(0, pt_client.y - win_rect.top)
+        end_x = min(win_w, off_x + cli_w)
+        end_y = min(win_h, off_y + cli_h)
+        if end_x <= off_x or end_y <= off_y:
+            return None
+
+        client_bgr = img[off_y:end_y, off_x:end_x]
+        if client_bgr.size == 0 or client_bgr.max() == 0:
+            return None
+        return client_bgr
+    finally:
+        ctypes.windll.gdi32.SelectObject(mem_dc, old_obj)
+        ctypes.windll.gdi32.DeleteObject(bmp)
+        ctypes.windll.gdi32.DeleteDC(mem_dc)
+        ctypes.windll.user32.ReleaseDC(hwnd, hwnd_dc)
+
+
+def safe_crop_with_pad(img, x, y, w, h):
+    """Cắt vùng (x, y, w, h) từ ảnh img, tự động bù viền đen nếu tọa độ vượt biên."""
+    ih, iw = img.shape[:2]
+    x1, y1 = int(round(x)), int(round(y))
+    w_i, h_i = max(20, int(round(w))), max(20, int(round(h)))
+    x2, y2 = x1 + w_i, y1 + h_i
+
+    canvas = np.zeros((h_i, w_i, 3), dtype=np.uint8)
+    sx1 = max(0, x1)
+    sy1 = max(0, y1)
+    sx2 = min(iw, x2)
+    sy2 = min(ih, y2)
+
+    if sx2 > sx1 and sy2 > sy1:
+        dx1 = sx1 - x1
+        dy1 = sy1 - y1
+        canvas[dy1 : dy1 + (sy2 - sy1), dx1 : dx1 + (sx2 - sx1)] = img[sy1:sy2, sx1:sx2]
+    return canvas
 
 
 def safe_activate_window(win):
@@ -155,8 +270,8 @@ class SacNuocBotApp:
         self.root = root
         self.app_title = "Tool Định Vị & Thao Tác Phím - Sặc Nước Online (15×13)"
         self.root.title(self.app_title)
-        self.root.geometry("1220x790")
-        self.root.minsize(1100, 740)
+        self.root.geometry("1230x800")
+        self.root.minsize(1120, 750)
         self.root.configure(bg="#1e222a")
 
         self.running = False
@@ -177,6 +292,12 @@ class SacNuocBotApp:
         self.player_path = ""
         self.bot_path = ""
 
+        # Trạng thái kéo chuột chỉnh lưới trên Canvas
+        self.drag_mode = None  # "move" | "resize"
+        self.drag_start_px = (0, 0)
+        self.drag_init_vals = (0.0, 0.0, 0.0, 0.0)
+        self.last_view_transform = None
+
         self.shared_state = {
             "game_found": False,
             "win_title": "",
@@ -194,16 +315,18 @@ class SacNuocBotApp:
         # Biến UI chính
         self.selected_win_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="auto_move")
+        self.canvas_tool_var = tk.StringVar(value="calibrate")  # "calibrate" | "obstacle"
+        self.pierce_window_var = tk.BooleanVar(value=True)
         self.threshold_var = tk.DoubleVar(value=0.62)
         self.player_offset_var = tk.IntVar(value=20)
         self.bot_offset_var = tk.IntVar(value=18)
         self.show_obstacles_var = tk.BooleanVar(value=True)
 
-        # Biến tinh chỉnh viền lưới (pixel bù thêm vào vùng bàn cờ)
-        self.adj_left_var = tk.IntVar(value=0)
-        self.adj_top_var = tk.IntVar(value=0)
-        self.adj_width_var = tk.IntVar(value=0)
-        self.adj_height_var = tk.IntVar(value=0)
+        # Thông số tọa độ gốc & kích thước từng ô (pixel)
+        self.origin_x_var = tk.DoubleVar(value=DEFAULT_ORIGIN_X)
+        self.origin_y_var = tk.DoubleVar(value=DEFAULT_ORIGIN_Y)
+        self.cell_w_var = tk.DoubleVar(value=DEFAULT_CELL_W)
+        self.cell_h_var = tk.DoubleVar(value=DEFAULT_CELL_H)
 
         # Biến cấu hình thao tác phím
         self.action_enabled_var = tk.BooleanVar(value=True)
@@ -222,10 +345,10 @@ class SacNuocBotApp:
         self.root.bind("<KeyPress>", self._on_global_key_press)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.root.after(150, self.preview_grid_once)
+        self.root.after(120, self._idle_preview_loop)
         self.root.after(50, self._refresh_ui)
 
-    # ================= LƯU & TẢI CẤU HÌNH CĂN CHỈNH LƯỚI =================
+    # ================= LƯU & TẢI CẤU HÌNH KÍCH THƯỚC Ô =================
     def _config_file_path(self):
         return os.path.join(get_app_dir(), "grid_config.json")
 
@@ -236,10 +359,14 @@ class SacNuocBotApp:
         try:
             with open(cfg_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            self.adj_left_var.set(int(data.get("adj_left", 0)))
-            self.adj_top_var.set(int(data.get("adj_top", 0)))
-            self.adj_width_var.set(int(data.get("adj_width", 0)))
-            self.adj_height_var.set(int(data.get("adj_height", 0)))
+            if "origin_x" in data:
+                self.origin_x_var.set(round(float(data["origin_x"]), 1))
+            if "origin_y" in data:
+                self.origin_y_var.set(round(float(data["origin_y"]), 1))
+            if "cell_w" in data:
+                self.cell_w_var.set(round(float(data["cell_w"]), 2))
+            if "cell_h" in data:
+                self.cell_h_var.set(round(float(data["cell_h"]), 2))
             self.player_offset_var.set(int(data.get("player_offset", 20)))
             self.bot_offset_var.set(int(data.get("bot_offset", 18)))
             self.threshold_var.set(float(data.get("threshold", 0.62)))
@@ -248,33 +375,41 @@ class SacNuocBotApp:
 
     def save_grid_config(self):
         data = {
-            "adj_left": self.adj_left_var.get(),
-            "adj_top": self.adj_top_var.get(),
-            "adj_width": self.adj_width_var.get(),
-            "adj_height": self.adj_height_var.get(),
-            "player_offset": self.player_offset_var.get(),
-            "bot_offset": self.bot_offset_var.get(),
-            "threshold": self.threshold_var.get(),
+            "origin_x": round(float(self.origin_x_var.get()), 1),
+            "origin_y": round(float(self.origin_y_var.get()), 1),
+            "cell_w": round(float(self.cell_w_var.get()), 2),
+            "cell_h": round(float(self.cell_h_var.get()), 2),
+            "player_offset": int(self.player_offset_var.get()),
+            "bot_offset": int(self.bot_offset_var.get()),
+            "threshold": round(float(self.threshold_var.get()), 2),
         }
         try:
             with open(self._config_file_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            self.lbl_footer.configure(text="Đã lưu thông số căn chỉnh lưới vào grid_config.json!")
+            self.lbl_footer.configure(
+                text=f"Đã lưu kích thước ô: Gốc ({data['origin_x']}, {data['origin_y']}) | Ô ({data['cell_w']} × {data['cell_h']} px)"
+            )
         except Exception as e:
             messagebox.showerror("Lỗi lưu cấu hình", str(e))
 
-    def reset_grid_offsets(self):
-        self.adj_left_var.set(0)
-        self.adj_top_var.set(0)
-        self.adj_width_var.set(0)
-        self.adj_height_var.set(0)
-        if not self.running:
-            self.preview_grid_once()
-        self.lbl_footer.configure(text="Đã đưa 4 thông số bù viền lưới về 0.")
-
-    def _on_grid_tune_changed(self):
-        if not self.running:
-            self.preview_grid_once()
+    def auto_fit_grid_to_window(self):
+        win = self._find_game_window()
+        if not win:
+            messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước!")
+            return
+        rect = get_client_screen_rect(win)
+        if not rect:
+            return
+        _, _, cw, ch = rect
+        scale_x = cw / BASE_CLIENT_W
+        scale_y = ch / BASE_CLIENT_H
+        self.origin_x_var.set(round(DEFAULT_ORIGIN_X * scale_x, 1))
+        self.origin_y_var.set(round(DEFAULT_ORIGIN_Y * scale_y, 1))
+        self.cell_w_var.set(round(DEFAULT_CELL_W * scale_x, 2))
+        self.cell_h_var.set(round(DEFAULT_CELL_H * scale_y, 2))
+        self.lbl_footer.configure(
+            text=f"Đã tự tính tỉ lệ theo cửa sổ ({cw}×{ch}): Ô {self.cell_w_var.get()} × {self.cell_h_var.get()} px"
+        )
 
     def _build_ui(self):
         style = ttk.Style()
@@ -291,7 +426,7 @@ class SacNuocBotApp:
         main_container.pack(fill=tk.BOTH, expand=True)
 
         # ================= CỘT TRÁI: BẢNG ĐIỀU KHIỂN =================
-        left_panel = ttk.Frame(main_container, width=445)
+        left_panel = ttk.Frame(main_container, width=455)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         left_panel.pack_propagate(False)
 
@@ -333,22 +468,18 @@ class SacNuocBotApp:
             fg="#e5c07b",
             font=("Segoe UI", 8, "bold"),
         )
-        self.lbl_game_status.pack(anchor="w", pady=(1, 3))
+        self.lbl_game_status.pack(anchor="w", pady=(1, 2))
+
+        chk_pierce_row = ttk.Frame(card_game, style="Card.TFrame")
+        chk_pierce_row.pack(fill=tk.X, pady=(0, 3))
+        ttk.Checkbutton(
+            chk_pierce_row,
+            text="Chụp xuyên cửa sổ (Không bị tool đè hình khi nằm trên game)",
+            variable=self.pierce_window_var,
+        ).pack(side=tk.LEFT)
 
         win_btn_row = ttk.Frame(card_game, style="Card.TFrame")
         win_btn_row.pack(fill=tk.X)
-
-        tk.Button(
-            win_btn_row,
-            text="👁 Xem thử lưới",
-            command=self.preview_grid_once,
-            bg="#3a3f4b",
-            fg="#98c379",
-            relief="flat",
-            font=("Segoe UI", 8, "bold"),
-            pady=3,
-            cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
 
         tk.Button(
             win_btn_row,
@@ -360,11 +491,11 @@ class SacNuocBotApp:
             font=("Segoe UI", 8),
             pady=3,
             cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=3)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
         tk.Button(
             win_btn_row,
-            text="📷 Chụp bàn cờ",
+            text="📷 Chụp bàn cờ mẫu",
             command=self.capture_board_sample,
             bg="#3a3f4b",
             fg="#ffffff",
@@ -372,16 +503,117 @@ class SacNuocBotApp:
             font=("Segoe UI", 8),
             pady=3,
             cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
-        # 2. Card Chọn Ảnh Mẫu
+        # 2. Card Tự Điều Chỉnh Kích Thước Ô & Vị Trí Lưới
+        card_grid = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
+        card_grid.pack(fill=tk.X, pady=(0, 5))
+
+        grid_head = ttk.Frame(card_grid, style="Card.TFrame")
+        grid_head.pack(fill=tk.X, pady=(0, 3))
+        ttk.Label(grid_head, text="2. TỰ ĐIỀU CHỈNH KÍCH THƯỚC Ô (15×13)", style="Header.TLabel").pack(side=tk.LEFT)
+
+        tk.Button(
+            grid_head,
+            text="💾 Lưu",
+            command=self.save_grid_config,
+            bg="#2ea043",
+            fg="#ffffff",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=8,
+            pady=1,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+
+        tk.Button(
+            grid_head,
+            text="Tự khớp cửa sổ",
+            command=self.auto_fit_grid_to_window,
+            bg="#3a3f4b",
+            fg="#61afef",
+            relief="flat",
+            font=("Segoe UI", 8),
+            padx=6,
+            pady=1,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        # Hàng 1: Tọa độ góc trên-trái (Gốc X, Gốc Y)
+        origin_row = ttk.Frame(card_grid, style="Card.TFrame")
+        origin_row.pack(fill=tk.X, pady=2)
+
+        ttk.Label(origin_row, text="Gốc Trái X:").pack(side=tk.LEFT)
+        tk.Spinbox(
+            origin_row,
+            from_=-200.0,
+            to=600.0,
+            increment=0.5,
+            format="%.1f",
+            textvariable=self.origin_x_var,
+            width=6,
+            bg="#1e222a",
+            fg="#61afef",
+            font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(4, 14))
+
+        ttk.Label(origin_row, text="Gốc Trên Y:").pack(side=tk.LEFT)
+        tk.Spinbox(
+            origin_row,
+            from_=-200.0,
+            to=600.0,
+            increment=0.5,
+            format="%.1f",
+            textvariable=self.origin_y_var,
+            width=6,
+            bg="#1e222a",
+            fg="#61afef",
+            font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        # Hàng 2: Kích thước từng ô (Ô Rộng px, Ô Cao px)
+        cell_row = ttk.Frame(card_grid, style="Card.TFrame")
+        cell_row.pack(fill=tk.X, pady=2)
+
+        ttk.Label(cell_row, text="Ô Rộng (px):").pack(side=tk.LEFT)
+        tk.Spinbox(
+            cell_row,
+            from_=15.0,
+            to=150.0,
+            increment=0.1,
+            format="%.2f",
+            textvariable=self.cell_w_var,
+            width=6,
+            bg="#1e222a",
+            fg="#98c379",
+            font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(4, 10))
+
+        ttk.Label(cell_row, text="Ô Cao (px):").pack(side=tk.LEFT)
+        tk.Spinbox(
+            cell_row,
+            from_=15.0,
+            to=150.0,
+            increment=0.1,
+            format="%.2f",
+            textvariable=self.cell_h_var,
+            width=6,
+            bg="#1e222a",
+            fg="#98c379",
+            font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(4, 0))
+
+        self.lbl_total_board = ttk.Label(cell_row, text="→ 765×624")
+        self.lbl_total_board.pack(side=tk.RIGHT)
+
+        # 3. Card Chọn Ảnh Mẫu & Tọa Độ
         card_tpl = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
         card_tpl.pack(fill=tk.X, pady=(0, 5))
 
-        ttk.Label(card_tpl, text="2. ẢNH MẪU NHẬN DIỆN", style="Header.TLabel").pack(anchor="w", pady=(0, 3))
+        ttk.Label(card_tpl, text="3. ẢNH MẪU & TỌA ĐỘ HIỆN TẠI", style="Header.TLabel").pack(anchor="w", pady=(0, 3))
 
         tpl_row = ttk.Frame(card_tpl, style="Card.TFrame")
-        tpl_row.pack(fill=tk.X)
+        tpl_row.pack(fill=tk.X, pady=(0, 4))
 
         self.lbl_player_thumb = tk.Label(tpl_row, text="NV", width=4, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
         self.lbl_player_thumb.pack(side=tk.LEFT, padx=(0, 4))
@@ -393,7 +625,7 @@ class SacNuocBotApp:
             fg="#98c379",
             relief="flat",
             font=("Segoe UI", 9, "bold"),
-            pady=5,
+            pady=4,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
 
@@ -407,17 +639,11 @@ class SacNuocBotApp:
             fg="#e06c75",
             relief="flat",
             font=("Segoe UI", 9, "bold"),
-            pady=5,
+            pady=4,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # 3. Card Tọa Độ Thời Gian Thực
-        card_pos = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
-        card_pos.pack(fill=tk.X, pady=(0, 5))
-
-        ttk.Label(card_pos, text="3. TỌA ĐỘ HIỆN TẠI (15 HÀNG × 13 CỘT)", style="Header.TLabel").pack(anchor="w", pady=(0, 2))
-
-        pos_row = ttk.Frame(card_pos, style="Card.TFrame")
+        pos_row = ttk.Frame(card_tpl, style="Card.TFrame")
         pos_row.pack(fill=tk.X)
 
         self.lbl_player_pos = ttk.Label(pos_row, text="NV: Hàng -- | Cột --", style="BigVal.TLabel")
@@ -428,7 +654,7 @@ class SacNuocBotApp:
         )
         self.lbl_bot_pos.pack(side=tk.RIGHT)
 
-        self.lbl_path_info = ttk.Label(card_pos, text="Lộ trình: Chưa xác định")
+        self.lbl_path_info = ttk.Label(card_tpl, text="Lộ trình: Chưa xác định")
         self.lbl_path_info.pack(anchor="w", pady=(2, 0))
 
         # 4. Card Cài Đặt Thao Tác Phím Khi Tới Bot
@@ -565,79 +791,18 @@ class SacNuocBotApp:
         )
         self.lbl_action_status.pack(anchor="w")
 
-        # 5. Card Căn Chỉnh Khung Lưới & Chế Độ
+        # 5. Card Chế Độ & Tinh Chỉnh Nhận Diện
         card_cfg = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
         card_cfg.pack(fill=tk.X, pady=(0, 5))
 
-        cfg_head = ttk.Frame(card_cfg, style="Card.TFrame")
-        cfg_head.pack(fill=tk.X, pady=(0, 2))
-        ttk.Label(cfg_head, text="5. CĂN CHỈNH LƯỚI & CHẾ ĐỘ", style="Header.TLabel").pack(side=tk.LEFT)
-
-        tk.Button(
-            cfg_head,
-            text="💾 Lưu",
-            command=self.save_grid_config,
-            bg="#2ea043",
-            fg="#ffffff",
-            relief="flat",
-            font=("Segoe UI", 8, "bold"),
-            padx=7,
-            pady=1,
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=(4, 0))
-
-        tk.Button(
-            cfg_head,
-            text="0px",
-            command=self.reset_grid_offsets,
-            bg="#3a3f4b",
-            fg="#abb2bf",
-            relief="flat",
-            font=("Segoe UI", 8),
-            padx=5,
-            pady=1,
-            cursor="hand2",
-        ).pack(side=tk.RIGHT)
-
-        # Hàng tinh chỉnh 4 cạnh bàn cờ (pixel)
-        border_row = ttk.Frame(card_cfg, style="Card.TFrame")
-        border_row.pack(fill=tk.X, pady=(2, 3))
-
-        for lbl_txt, var_obj in [
-            ("Trái:", self.adj_left_var),
-            ("Trên:", self.adj_top_var),
-            ("Rộng:", self.adj_width_var),
-            ("Cao:", self.adj_height_var),
-        ]:
-            ttk.Label(border_row, text=lbl_txt).pack(side=tk.LEFT)
-            tk.Spinbox(
-                border_row,
-                from_=-120,
-                to=120,
-                increment=1,
-                textvariable=var_obj,
-                command=self._on_grid_tune_changed,
-                width=4,
-                bg="#1e222a",
-                fg="#61afef",
-                font=("Consolas", 9, "bold"),
-            ).pack(side=tk.LEFT, padx=(2, 6))
-
         mode_row = ttk.Frame(card_cfg, style="Card.TFrame")
-        mode_row.pack(fill=tk.X)
+        mode_row.pack(fill=tk.X, pady=(0, 3))
         ttk.Radiobutton(
             mode_row, text="Tự di chuyển & bấm phím", variable=self.mode_var, value="auto_move"
         ).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Radiobutton(
             mode_row, text="Chỉ định vị (Xem thử)", variable=self.mode_var, value="detect_only"
         ).pack(side=tk.LEFT)
-
-        ttk.Checkbutton(
-            card_cfg,
-            text="Hiện dấu X vật cản trên lưới (Click ô để bật/tắt)",
-            variable=self.show_obstacles_var,
-            command=self._on_grid_tune_changed,
-        ).pack(anchor="w", pady=(1, 3))
 
         tune_row = ttk.Frame(card_cfg, style="Card.TFrame")
         tune_row.pack(fill=tk.X)
@@ -698,29 +863,45 @@ class SacNuocBotApp:
         right_panel.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
         top_bar = ttk.Frame(right_panel, style="Card.TFrame")
-        top_bar.pack(fill=tk.X, pady=(0, 6))
+        top_bar.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(
+        ttk.Label(top_bar, text="CHUỘT TRÊN LƯỚI:", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Radiobutton(
             top_bar,
-            text="BẢN ĐỒ TRỰC TIẾP (Hàng 1→15 ngang | Cột 1→13 dọc)",
-            style="Header.TLabel",
+            text="📐 Kéo chỉnh ô",
+            variable=self.canvas_tool_var,
+            value="calibrate",
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Radiobutton(
+            top_bar,
+            text="🧱 Đặt/xóa vật cản (X)",
+            variable=self.canvas_tool_var,
+            value="obstacle",
+        ).pack(side=tk.LEFT, padx=(0, 8))
+
+        ttk.Checkbutton(
+            top_bar,
+            text="Hiện X",
+            variable=self.show_obstacles_var,
         ).pack(side=tk.LEFT)
 
         tk.Button(
             top_bar,
-            text="↺ Khôi phục vật cản gốc",
+            text="↺ Reset vật cản",
             command=self.reset_map_grid,
             bg="#3a3f4b",
             fg="#e6edf3",
             relief="flat",
-            font=("Segoe UI", 9),
-            padx=8,
+            font=("Segoe UI", 8),
+            padx=7,
             pady=2,
             cursor="hand2",
         ).pack(side=tk.RIGHT)
 
-        self.canvas_w = 700
-        self.canvas_h = 625
+        self.canvas_w = 710
+        self.canvas_h = 640
         self.canvas = tk.Canvas(
             right_panel,
             width=self.canvas_w,
@@ -731,17 +912,98 @@ class SacNuocBotApp:
             cursor="crosshair",
         )
         self.canvas.pack(pady=4)
-        self.canvas.bind("<Button-1>", self.on_canvas_click)
+        self.canvas.bind("<ButtonPress-1>", self.on_canvas_mouse_down)
+        self.canvas.bind("<B1-Motion>", self.on_canvas_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_canvas_mouse_up)
+        self.canvas.bind("<MouseWheel>", self.on_canvas_wheel)
 
         self.lbl_footer = tk.Label(
             right_panel,
-            text="Mẹo: Dùng 4 ô Trái / Trên / Rộng / Cao ở mục 5 nếu cần nhích đường kẻ khớp 100% mép gạch, sau đó bấm 💾 Lưu.",
+            text="Mẹo: Ở chế độ 'Kéo chỉnh ô', kéo bên trong lưới để dời vị trí, kéo chấm vàng ở góc dưới-phải Hàng 15 Cột 13 để chỉnh kích thước ô!",
             bg="#282c34",
             fg="#abb2bf",
             font=("Segoe UI", 9),
             anchor="w",
         )
         self.lbl_footer.pack(fill=tk.X, pady=(6, 0))
+
+    # ================= TƯƠNG TÁC CHUỘT TRỰC TIẾP TRÊN LƯỚI =================
+    def on_canvas_mouse_down(self, event):
+        tf = self.last_view_transform
+        if not tf:
+            return
+
+        if self.canvas_tool_var.get() == "obstacle":
+            self._toggle_obstacle_at_canvas(event.x, event.y, tf)
+            return
+
+        # Chế độ "calibrate": kiểm tra xem người dùng bấm vào chấm góc dưới-phải hay bấm trong lưới
+        hx, hy = tf["handle_xy"]
+        if abs(event.x - hx) <= 14 and abs(event.y - hy) <= 14:
+            self.drag_mode = "resize"
+        else:
+            self.drag_mode = "move"
+
+        self.drag_start_px = (event.x, event.y)
+        self.drag_init_vals = (
+            float(self.origin_x_var.get()),
+            float(self.origin_y_var.get()),
+            float(self.cell_w_var.get()),
+            float(self.cell_h_var.get()),
+        )
+
+    def on_canvas_mouse_drag(self, event):
+        if not self.drag_mode or not self.last_view_transform:
+            return
+        tf = self.last_view_transform
+        dx_canvas = event.x - self.drag_start_px[0]
+        dy_canvas = event.y - self.drag_start_px[1]
+
+        dx_client = dx_canvas / tf["scale_x"]
+        dy_client = dy_canvas / tf["scale_y"]
+
+        ox0, oy0, cw0, ch0 = self.drag_init_vals
+
+        if self.drag_mode == "move":
+            self.origin_x_var.set(round(ox0 + dx_client, 1))
+            self.origin_y_var.set(round(oy0 + dy_client, 1))
+        elif self.drag_mode == "resize":
+            new_cw = max(15.0, min(150.0, cw0 + dx_client / SO_HANG))
+            new_ch = max(15.0, min(150.0, ch0 + dy_client / SO_COT))
+            self.cell_w_var.set(round(new_cw, 2))
+            self.cell_h_var.set(round(new_ch, 2))
+
+    def on_canvas_mouse_up(self, event):
+        if self.drag_mode:
+            self.drag_mode = None
+            self.lbl_footer.configure(
+                text=f"Vị trí gốc: ({self.origin_x_var.get()}, {self.origin_y_var.get()}) | Kích thước 1 ô: {self.cell_w_var.get()} × {self.cell_h_var.get()} px (Bấm 💾 Lưu để giữ lại)"
+            )
+
+    def on_canvas_wheel(self, event):
+        if self.canvas_tool_var.get() != "calibrate":
+            return
+        step = 0.2 if event.delta > 0 else -0.2
+        if event.state & 0x0001:  # Giữ Shift: chỉnh chiều cao ô
+            self.cell_h_var.set(round(max(15.0, min(150.0, float(self.cell_h_var.get()) + step)), 2))
+        else:  # Mặc định: chỉnh chiều rộng ô
+            self.cell_w_var.set(round(max(15.0, min(150.0, float(self.cell_w_var.get()) + step)), 2))
+
+    def _toggle_obstacle_at_canvas(self, cx, cy, tf):
+        gx0, gy0 = tf["grid_origin_canvas"]
+        gw_c, gh_c = tf["grid_size_canvas"]
+        if not (gx0 <= cx <= gx0 + gw_c and gy0 <= cy <= gy0 + gh_c):
+            return
+        hang = int((cx - gx0) // (gw_c / SO_HANG)) + 1
+        cot = int((cy - gy0) // (gh_c / SO_COT)) + 1
+        hang = max(1, min(SO_HANG, hang))
+        cot = max(1, min(SO_COT, cot))
+
+        with self.lock:
+            self.map_grid[cot - 1][hang - 1] = 0 if self.map_grid[cot - 1][hang - 1] == 1 else 1
+            state = "VẬT CẢN" if self.map_grid[cot - 1][hang - 1] == 1 else "ĐƯỜNG TRỐNG"
+
+        self.lbl_footer.configure(text=f"Đã đổi ô [Hàng {hang}, Cột {cot}] thành: {state}")
 
     # ================= CÀI ĐẶT & THỰC THI THAO TÁC PHÍM =================
     def append_quick_key(self, key_name):
@@ -852,7 +1114,7 @@ class SacNuocBotApp:
                 continue
 
             hwnd = getattr(w, "_hWnd", None)
-            rect = get_client_screen_rect(w)
+            rect = get_client_screen_rect(hwnd)
             cw, ch = (rect[2], rect[3]) if rect else (w.width, w.height)
             label = f"[{idx}] {title} ({cw}×{ch})"
             new_map[label] = hwnd
@@ -887,8 +1149,6 @@ class SacNuocBotApp:
         label = self.selected_win_var.get()
         self.selected_hwnd = self.window_map.get(label)
         self._update_selected_window_status()
-        if not self.running:
-            self.preview_grid_once()
 
     def _find_game_window(self):
         if self.selected_hwnd is None:
@@ -903,10 +1163,10 @@ class SacNuocBotApp:
         if win:
             if win.isMinimized:
                 self.lbl_game_status.configure(
-                    text=f"● Đã chọn (đang thu nhỏ): {win.title}", fg="#e5c07b"
+                    text=f"● Đã chọn (đang thu nhỏ - hãy mở lên): {win.title}", fg="#e5c07b"
                 )
             else:
-                rect = get_client_screen_rect(win)
+                rect = get_client_screen_rect(self.selected_hwnd)
                 cw, ch = (rect[2], rect[3]) if rect else (win.width, win.height)
                 self.lbl_game_status.configure(
                     text=f"● Sẵn sàng: {win.title} [Client: {cw}×{ch}]", fg="#98c379"
@@ -922,8 +1182,32 @@ class SacNuocBotApp:
             messagebox.showwarning("Chưa chọn cửa sổ", "Vui lòng chọn cửa sổ game trong danh sách trước!")
             return
         safe_activate_window(win)
-        self.preview_grid_once()
         self.lbl_footer.configure(text=f"Đã đưa cửa sổ '{win.title}' lên phía trước.")
+
+    # ================= CHỤP CỬA SỔ GAME (XUYÊN CỬA SỔ HOẶC MÀN HÌNH) =================
+    def _grab_client_bgr(self, win, sct=None):
+        """Chụp vùng Client của game. Ưu tiên PrintWindow để không bị cửa sổ tool che khuất."""
+        hwnd = getattr(win, "_hWnd", None)
+        if self.pierce_window_var.get() and hwnd:
+            img = capture_window_client_printwindow(hwnd)
+            if img is not None:
+                return img
+
+        rect = get_client_screen_rect(hwnd)
+        if not rect:
+            rect = (win.left, win.top, win.width, win.height)
+        region = {"left": rect[0], "top": rect[1], "width": rect[2], "height": rect[3]}
+        if sct is not None:
+            return np.array(sct.grab(region))[:, :, :3]
+        with mss.mss() as local_sct:
+            return np.array(local_sct.grab(region))[:, :, :3]
+
+    def _get_grid_params(self):
+        ox = float(self.origin_x_var.get())
+        oy = float(self.origin_y_var.get())
+        cw = max(15.0, float(self.cell_w_var.get()))
+        ch = max(15.0, float(self.cell_h_var.get()))
+        return ox, oy, cw, ch
 
     # ================= XỬ LÝ ẢNH MẪU & BẢN ĐỒ =================
     def _auto_load_default_templates(self):
@@ -945,8 +1229,6 @@ class SacNuocBotApp:
         )
         if path:
             self._load_template_file(kind, path)
-            if not self.running:
-                self.preview_grid_once()
 
     def _load_template_file(self, kind, path):
         img = load_image_unicode(path)
@@ -974,88 +1256,38 @@ class SacNuocBotApp:
     def reset_map_grid(self):
         with self.lock:
             self.map_grid = [row[:] for row in DEFAULT_MAP_GRID]
-        if not self.running:
-            self.preview_grid_once()
         self.lbl_footer.configure(text="Đã khôi phục ma trận vật cản ban đầu.")
-
-    def on_canvas_click(self, event):
-        margin_x, margin_y = 26, 22
-        grid_w = self.canvas_w - margin_x - 10
-        grid_h = self.canvas_h - margin_y - 10
-
-        if not (margin_x <= event.x <= margin_x + grid_w and margin_y <= event.y <= margin_y + grid_h):
-            return
-
-        hang = int((event.x - margin_x) // (grid_w / SO_HANG)) + 1
-        cot = int((event.y - margin_y) // (grid_h / SO_COT)) + 1
-        hang = max(1, min(SO_HANG, hang))
-        cot = max(1, min(SO_COT, cot))
-
-        with self.lock:
-            self.map_grid[cot - 1][hang - 1] = 0 if self.map_grid[cot - 1][hang - 1] == 1 else 1
-            state = "VẬT CẢN" if self.map_grid[cot - 1][hang - 1] == 1 else "ĐƯỜNG TRỐNG"
-
-        if not self.running:
-            self.preview_grid_once()
-        self.lbl_footer.configure(text=f"Đã đổi ô [Hàng {hang}, Cột {cot}] thành: {state}")
-
-    def _get_board_region(self, win):
-        """Tính vùng bàn cờ 15x13 dựa trên vùng Client thực + các pixel tinh chỉnh thủ công."""
-        cx, cy, cw, ch = get_client_screen_rect(win)
-        board_x = int(round(cx + cw * BOARD_X_RATIO)) + self.adj_left_var.get()
-        board_y = int(round(cy + ch * BOARD_Y_RATIO)) + self.adj_top_var.get()
-        board_w = max(150, int(round(cw * BOARD_W_RATIO)) + self.adj_width_var.get())
-        board_h = max(130, int(round(ch * BOARD_H_RATIO)) + self.adj_height_var.get())
-        return {"left": board_x, "top": board_y, "width": board_w, "height": board_h}
-
-    def preview_grid_once(self):
-        """Chụp nhanh 1 khung hình để kiểm tra độ khớp đường kẻ lưới ngay cả khi chưa bấm Bắt Đầu."""
-        win = self._find_game_window()
-        if not win or win.isMinimized:
-            return
-        try:
-            region = self._get_board_region(win)
-            with mss.mss() as sct:
-                frame = np.array(sct.grab(region))[:, :, :3]
-            vis, p_pos, b_pos, p_conf, b_conf, path, _ = self._analyze_frame(frame)
-            rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
-            self._draw_canvas_with_rulers(rgb_vis)
-            if p_pos:
-                self.lbl_player_pos.configure(text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(p_conf*100)}%)")
-            if b_pos:
-                self.lbl_bot_pos.configure(text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(b_conf*100)}%)")
-        except Exception:
-            pass
 
     def capture_board_sample(self):
         win = self._find_game_window()
         if not win:
             messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước khi chụp bàn cờ!")
             return
-        safe_activate_window(win)
-        time.sleep(0.15)
-        region = self._get_board_region(win)
-        with mss.mss() as sct:
-            frame = np.array(sct.grab(region))[:, :, :3]
+        client_bgr = self._grab_client_bgr(win)
+        ox, oy, cw, ch = self._get_grid_params()
+        board_img = safe_crop_with_pad(client_bgr, ox, oy, cw * SO_HANG, ch * SO_COT)
         save_path = os.path.join(get_app_dir(), "ban_co_mau.png")
-        cv2.imencode(".png", frame)[1].tofile(save_path)
+        cv2.imencode(".png", board_img)[1].tofile(save_path)
         messagebox.showinfo(
             "Đã chụp bàn cờ",
-            f"Đã chụp cửa sổ '{win.title}' và lưu tại:\n{save_path}\n\nBạn có thể mở file này để cắt nhân vật thành player.png và bot thành bot.png.",
+            f"Đã chụp bàn cờ (xuyên cửa sổ, không bị tool đè) và lưu tại:\n{save_path}\n\nBạn có thể mở file này để cắt nhân vật thành player.png và bot thành bot.png.",
         )
 
     # ================= PHÂN TÍCH KHUNG HÌNH & LỘ TRÌNH =================
-    def _analyze_frame(self, frame):
-        bh, bw = frame.shape[:2]
-        tile_w = bw / SO_HANG
-        tile_h = bh / SO_COT
+    def _analyze_client_frame(self, client_bgr):
+        ox, oy, tile_w, tile_h = self._get_grid_params()
+        board_w = tile_w * SO_HANG
+        board_h = tile_h * SO_COT
+
+        # Cắt vùng bàn cờ chính xác để nhận diện mẫu
+        board_img = safe_crop_with_pad(client_bgr, ox, oy, board_w, board_h)
 
         thresh = self.threshold_var.get()
         p_off = self.player_offset_var.get()
         b_off = self.bot_offset_var.get()
 
-        p_pos, p_px, p_conf = self._find_entity(frame, self.player_tpl, p_off, tile_w, tile_h, thresh)
-        b_pos, b_px, b_conf = self._find_entity(frame, self.bot_tpl, b_off, tile_w, tile_h, thresh)
+        p_pos, p_px, p_conf = self._find_entity(board_img, self.player_tpl, p_off, tile_w, tile_h, thresh)
+        b_pos, b_px, b_conf = self._find_entity(board_img, self.bot_tpl, b_off, tile_w, tile_h, thresh)
 
         with self.lock:
             grid_copy = [r[:] for r in self.map_grid]
@@ -1063,37 +1295,63 @@ class SacNuocBotApp:
         path = self._bfs_path(grid_copy, p_pos, b_pos) if (p_pos and b_pos) else []
         next_key = self._get_dir_key(path[0], path[1]) if len(path) > 1 else None
 
-        vis = frame.copy()
+        # Cắt khung xem trước có thêm lề PREVIEW_PAD_PX xung quanh để dễ thấy 4 mép tường khi chỉnh ô
+        pad = PREVIEW_PAD_PX
+        vis = safe_crop_with_pad(client_bgr, ox - pad, oy - pad, board_w + pad * 2, board_h + pad * 2)
+
         if self.show_obstacles_var.get():
             for c in range(1, SO_COT + 1):
                 for h in range(1, SO_HANG + 1):
                     if grid_copy[c - 1][h - 1] == 1:
-                        cx = int((h - 0.5) * tile_w)
-                        cy = int((c - 0.5) * tile_h)
+                        cx = int(round(pad + (h - 0.5) * tile_w))
+                        cy = int(round(pad + (c - 0.5) * tile_h))
                         cv2.drawMarker(vis, (cx, cy), (0, 140, 255), cv2.MARKER_TILTED_CROSS, 10, 1)
 
         if len(path) > 1:
-            pts = [(int((h - 0.5) * tile_w), int((c - 0.5) * tile_h)) for h, c in path]
+            pts = [
+                (int(round(pad + (h - 0.5) * tile_w)), int(round(pad + (c - 0.5) * tile_h)))
+                for h, c in path
+            ]
             for i in range(len(pts) - 1):
                 cv2.line(vis, pts[i], pts[i + 1], (255, 0, 255), 3)
 
         if p_pos and p_px:
-            cv2.circle(vis, p_px, 6, (0, 255, 0), -1)
+            px_draw = (int(round(pad + p_px[0])), int(round(pad + p_px[1])))
+            cv2.circle(vis, px_draw, 6, (0, 255, 0), -1)
             cv2.putText(
                 vis, f"ME H{p_pos[0]},C{p_pos[1]}",
-                (max(4, p_px[0] - 35), max(16, p_px[1] - 10)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 255, 0), 2,
+                (max(4, px_draw[0] - 35), max(16, px_draw[1] - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 0), 2,
             )
 
         if b_pos and b_px:
-            cv2.circle(vis, b_px, 6, (0, 0, 255), -1)
+            bx_draw = (int(round(pad + b_px[0])), int(round(pad + b_px[1])))
+            cv2.circle(vis, bx_draw, 6, (0, 0, 255), -1)
             cv2.putText(
                 vis, f"BOT H{b_pos[0]},C{b_pos[1]}",
-                (max(4, b_px[0] - 35), max(16, b_px[1] - 10)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 255), 2,
+                (max(4, bx_draw[0] - 35), max(16, bx_draw[1] - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 255), 2,
             )
 
         return vis, p_pos, b_pos, p_conf, b_conf, path, next_key
+
+    # ================= VÒNG LẶP XEM TRƯỚC KHI CHƯA BẤM BẮT ĐẦU =================
+    def _idle_preview_loop(self):
+        if not self.running:
+            win = self._find_game_window()
+            if win and not win.isMinimized and win.width > 100 and win.height > 100:
+                try:
+                    client_bgr = self._grab_client_bgr(win)
+                    vis, p_pos, b_pos, p_conf, b_conf, _, _ = self._analyze_client_frame(client_bgr)
+                    rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+                    self._draw_canvas_with_rulers(rgb_vis)
+                    if p_pos:
+                        self.lbl_player_pos.configure(text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(p_conf*100)}%)")
+                    if b_pos:
+                        self.lbl_bot_pos.configure(text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(b_conf*100)}%)")
+                except Exception:
+                    pass
+        self.root.after(180, self._idle_preview_loop)
 
     # ================= ĐIỀU KHIỂN LUỒNG CHẠY & DI CHUYỂN =================
     def start_bot(self):
@@ -1196,13 +1454,12 @@ class SacNuocBotApp:
             return
         safe_activate_window(win)
 
-        region = self._get_board_region(win)
-        tile_w = region["width"] / SO_HANG
-        tile_h = region["height"] / SO_COT
+        ox, oy, tile_w, tile_h = self._get_grid_params()
+        client_bgr = self._grab_client_bgr(win, sct)
+        board_img = safe_crop_with_pad(client_bgr, ox, oy, tile_w * SO_HANG, tile_h * SO_COT)
 
-        frame = np.array(sct.grab(region))[:, :, :3]
         curr_pos, _, _ = self._find_entity(
-            frame, self.player_tpl, self.player_offset_var.get(), tile_w, tile_h, self.threshold_var.get()
+            board_img, self.player_tpl, self.player_offset_var.get(), tile_w, tile_h, self.threshold_var.get()
         )
         if curr_pos is None or curr_pos == target_cell:
             return
@@ -1218,12 +1475,11 @@ class SacNuocBotApp:
                 win = self._find_game_window()
                 if not win:
                     break
-                region = self._get_board_region(win)
-                tile_w = region["width"] / SO_HANG
-                tile_h = region["height"] / SO_COT
-                frame = np.array(sct.grab(region))[:, :, :3]
+                ox, oy, tile_w, tile_h = self._get_grid_params()
+                client_bgr = self._grab_client_bgr(win, sct)
+                board_img = safe_crop_with_pad(client_bgr, ox, oy, tile_w * SO_HANG, tile_h * SO_COT)
                 pos, foot_px, _ = self._find_entity(
-                    frame, self.player_tpl, self.player_offset_var.get(), tile_w, tile_h, self.threshold_var.get()
+                    board_img, self.player_tpl, self.player_offset_var.get(), tile_w, tile_h, self.threshold_var.get()
                 )
                 if pos == target_cell and foot_px is not None:
                     tx = (target_cell[0] - 0.5) * tile_w
@@ -1244,12 +1500,9 @@ class SacNuocBotApp:
                     time.sleep(0.2)
                     continue
 
-                rect = get_client_screen_rect(win)
-                cw, ch = (rect[2], rect[3]) if rect else (win.width, win.height)
-
-                region = self._get_board_region(win)
-                frame = np.array(sct.grab(region))[:, :, :3]
-                vis, p_pos, b_pos, p_conf, b_conf, path, next_key = self._analyze_frame(frame)
+                client_bgr = self._grab_client_bgr(win, sct)
+                ch, cw = client_bgr.shape[:2]
+                vis, p_pos, b_pos, p_conf, b_conf, path, next_key = self._analyze_client_frame(client_bgr)
                 rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
 
                 with self.lock:
@@ -1286,6 +1539,9 @@ class SacNuocBotApp:
         self.release_all_held_keys()
 
     def _refresh_ui(self):
+        ox, oy, tile_w, tile_h = self._get_grid_params()
+        self.lbl_total_board.configure(text=f"→ {int(round(tile_w * SO_HANG))}×{int(round(tile_h * SO_COT))}")
+
         with self.lock:
             act_txt = self.shared_state["action_status"]
         self.lbl_action_status.configure(text=f"Trạng thái phím: {act_txt}")
@@ -1340,35 +1596,61 @@ class SacNuocBotApp:
         self.root.after(50, self._refresh_ui)
 
     def _draw_canvas_with_rulers(self, rgb_img):
-        margin_x, margin_y = 26, 22
-        grid_w = self.canvas_w - margin_x - 10
-        grid_h = self.canvas_h - margin_y - 10
+        margin_x, margin_y = 24, 20
+        view_w = self.canvas_w - margin_x - 8
+        view_h = self.canvas_h - margin_y - 8
 
-        pil_img = Image.fromarray(rgb_img).resize((grid_w, grid_h), Image.Resampling.BILINEAR)
+        src_h, src_w = rgb_img.shape[:2]
+        scale_x = view_w / max(1, src_w)
+        scale_y = view_h / max(1, src_h)
+
+        pil_img = Image.fromarray(rgb_img).resize((view_w, view_h), Image.Resampling.BILINEAR)
         tk_img = ImageTk.PhotoImage(pil_img)
 
         self.canvas.delete("all")
         self.canvas.create_image(margin_x, margin_y, anchor="nw", image=tk_img)
         self.canvas.image = tk_img
 
-        tile_w = grid_w / SO_HANG
-        tile_h = grid_h / SO_COT
+        _, _, tile_w, tile_h = self._get_grid_params()
+        pad = PREVIEW_PAD_PX
 
+        gx0 = margin_x + pad * scale_x
+        gy0 = margin_y + pad * scale_y
+        cell_w_c = tile_w * scale_x
+        cell_h_c = tile_h * scale_y
+        gw_c = cell_w_c * SO_HANG
+        gh_c = cell_h_c * SO_COT
+
+        # Vẽ lưới 15x13 chồng lên vùng sàn đấu
         for h in range(SO_HANG + 1):
-            x = margin_x + h * tile_w
-            self.canvas.create_line(x, margin_y, x, margin_y + grid_h, fill="#00ffff", width=1)
+            x = gx0 + h * cell_w_c
+            line_w = 2 if h in (0, SO_HANG) else 1
+            self.canvas.create_line(x, gy0, x, gy0 + gh_c, fill="#00ffff", width=line_w)
             if h < SO_HANG:
                 self.canvas.create_text(
-                    x + tile_w / 2, margin_y / 2, text=str(h + 1), fill="#61afef", font=("Segoe UI", 8, "bold")
+                    x + cell_w_c / 2, margin_y / 2, text=str(h + 1), fill="#61afef", font=("Segoe UI", 8, "bold")
                 )
 
         for c in range(SO_COT + 1):
-            y = margin_y + c * tile_h
-            self.canvas.create_line(margin_x, y, margin_x + grid_w, y, fill="#00ffff", width=1)
+            y = gy0 + c * cell_h_c
+            line_w = 2 if c in (0, SO_COT) else 1
+            self.canvas.create_line(gx0, y, gx0 + gw_c, y, fill="#00ffff", width=line_w)
             if c < SO_COT:
                 self.canvas.create_text(
-                    margin_x / 2, y + tile_h / 2, text=str(c + 1), fill="#e5c07b", font=("Segoe UI", 8, "bold")
+                    margin_x / 2, y + cell_h_c / 2, text=str(c + 1), fill="#e5c07b", font=("Segoe UI", 8, "bold")
                 )
+
+        # Vẽ chấm tay cầm co giãn màu vàng ở góc dưới-phải Hàng 15 Cột 13
+        hx, hy = gx0 + gw_c, gy0 + gh_c
+        self.canvas.create_oval(hx - 6, hy - 6, hx + 6, hy + 6, fill="#e5c07b", outline="#da3633", width=2)
+
+        self.last_view_transform = {
+            "scale_x": scale_x,
+            "scale_y": scale_y,
+            "grid_origin_canvas": (gx0, gy0),
+            "grid_size_canvas": (gw_c, gh_c),
+            "handle_xy": (hx, hy),
+        }
 
     def on_close(self):
         self.running = False
