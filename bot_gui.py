@@ -328,8 +328,8 @@ class SacNuocBotApp:
         self.banner_delay_sec_var = tk.DoubleVar(value=0.35)
 
         self.threshold_var = tk.DoubleVar(value=0.55)
-        self.player_offset_var = tk.IntVar(value=20)
-        self.bot_offset_var = tk.IntVar(value=18)
+        self.player_offset_var = tk.IntVar(value=0)
+        self.bot_offset_var = tk.IntVar(value=0)
         self.show_obstacles_var = tk.BooleanVar(value=True)
         self.center_align_var = tk.BooleanVar(value=True)
 
@@ -382,8 +382,8 @@ class SacNuocBotApp:
                 self.cell_w_var.set(round(float(data["cell_w"]), 2))
             if "cell_h" in data:
                 self.cell_h_var.set(round(float(data["cell_h"]), 2))
-            self.player_offset_var.set(int(data.get("player_offset", 20)))
-            self.bot_offset_var.set(int(data.get("bot_offset", 18)))
+            self.player_offset_var.set(int(data.get("player_offset", 0)))
+            self.bot_offset_var.set(int(data.get("bot_offset", 0)))
             self.threshold_var.set(float(data.get("threshold", 0.55)))
             self.center_align_var.set(bool(data.get("center_align", True)))
             self.wait_start_banner_var.set(bool(data.get("wait_start_banner", True)))
@@ -1767,11 +1767,18 @@ class SacNuocBotApp:
         if max_val < eff_threshold:
             return None, None, float(max_val)
 
-        foot_x = int(round(best_cx))
-        foot_y = int(round(best_cy + foot_offset_y))
-        hang = max(1, min(SO_HANG, int(foot_x // tile_w) + 1))
-        cot = max(1, min(SO_COT, int(foot_y // tile_h) + 1))
-        return (hang, cot), (foot_x, foot_y), float(max_val)
+        # Tâm hình ảnh nhận diện được (hoặc dịch dọc theo Bù chân NV / Bù chân Bot nếu người dùng có chỉnh)
+        center_x = best_cx
+        center_y = best_cy + foot_offset_y
+
+        # Xác định ô (Hàng, Cột) trực tiếp theo tâm hình ảnh
+        hang = max(1, min(SO_HANG, int(center_x // tile_w) + 1))
+        cot = max(1, min(SO_COT, int(center_y // tile_h) + 1))
+
+        # Gắn tọa độ hiển thị tâm định vị vào đúng tâm ô (Hàng, Cột) để chấm tròn luôn nằm ngay giữa tâm ô
+        snapped_x = int(round((hang - 0.5) * tile_w))
+        snapped_y = int(round((cot - 0.5) * tile_h))
+        return (hang, cot), (snapped_x, snapped_y), float(max_val)
 
     # ================= PHÂN TÍCH KHUNG HÌNH & VẼ LƯỚI =================
     def _analyze_client_frame(self, client_bgr):
@@ -1850,23 +1857,21 @@ class SacNuocBotApp:
 
         if p_pos and p_px:
             px_draw = (int(round(pad + p_px[0])), int(round(pad + p_px[1])))
-            # Vẽ thêm tâm ô hiện tại của nhân vật để dễ đối chiếu độ lệch
-            cell_cx = int(round(pad + (p_pos[0] - 0.5) * tile_w))
-            cell_cy = int(round(pad + (p_pos[1] - 0.5) * tile_h))
-            cv2.circle(vis, (cell_cx, cell_cy), 3, (255, 255, 0), -1)
-            cv2.circle(vis, px_draw, 6, (0, 255, 0), -1)
+            cv2.circle(vis, px_draw, 9, (0, 255, 0), 2)
+            cv2.circle(vis, px_draw, 4, (0, 255, 0), -1)
             cv2.putText(
                 vis, f"ME H{p_pos[0]},C{p_pos[1]}",
-                (max(4, px_draw[0] - 35), max(16, px_draw[1] - 10)),
+                (max(4, px_draw[0] - 35), max(16, px_draw[1] - 12)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 255, 0), 2,
             )
 
         if b_pos and b_px:
             bx_draw = (int(round(pad + b_px[0])), int(round(pad + b_px[1])))
-            cv2.circle(vis, bx_draw, 6, (0, 0, 255), -1)
+            cv2.circle(vis, bx_draw, 9, (0, 0, 255), 2)
+            cv2.circle(vis, bx_draw, 4, (0, 0, 255), -1)
             cv2.putText(
                 vis, f"BOT H{b_pos[0]},C{b_pos[1]}",
-                (max(4, bx_draw[0] - 35), max(16, bx_draw[1] - 10)),
+                (max(4, bx_draw[0] - 35), max(16, bx_draw[1] - 12)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 255), 2,
             )
 
