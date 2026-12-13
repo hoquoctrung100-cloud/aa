@@ -14,6 +14,9 @@ from PIL import Image, ImageTk
 import pydirectinput
 import pygetwindow as gw
 
+# Tắt failsafe mặc định của pydirectinput nếu chuột vô tình chạm góc màn hình
+pydirectinput.FAILSAFE = False
+
 # Bật DPI Awareness trên Windows để tọa độ cửa sổ khớp 100% khi scale 125%/150%
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -59,6 +62,55 @@ DIRECTION_LABELS = {
     "right": "Sang Phải (→)",
 }
 
+# Ánh xạ tên phím từ Tkinter keysym & alias phổ biến sang tên phím chuẩn của pydirectinput
+KEY_ALIAS_MAP = {
+    " ": "space",
+    "spacebar": "space",
+    "control_l": "ctrl",
+    "control_r": "ctrlright",
+    "control": "ctrl",
+    "shift_l": "shift",
+    "shift_r": "shiftright",
+    "alt_l": "alt",
+    "alt_r": "altright",
+    "return": "enter",
+    "escape": "esc",
+    "back_space": "backspace",
+    "delete": "del",
+    "insert": "ins",
+    "prior": "pageup",
+    "next": "pagedown",
+    "arrowup": "up",
+    "arrowdown": "down",
+    "arrowleft": "left",
+    "arrowright": "right",
+}
+
+
+def normalize_key_name(raw):
+    """Chuẩn hóa tên phím người dùng nhập/bấm sang tên phím hợp lệ của pydirectinput."""
+    if not raw:
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    return KEY_ALIAS_MAP.get(cleaned, cleaned)
+
+
+def parse_key_sequence(seq_str):
+    """Tách chuỗi phím cách nhau bởi dấu phẩy hoặc khoảng trắng thành danh sách phím chuẩn."""
+    if not seq_str:
+        return []
+    # Hỗ trợ nhập dạng "space, ctrl" hoặc "space + ctrl" hoặc "space ctrl"
+    unified = seq_str.replace("+", ",").replace(";", ",")
+    parts = []
+    for chunk in unified.split(","):
+        for token in chunk.strip().split():
+            k = normalize_key_name(token)
+            if k:
+                parts.append(k)
+    return parts
+
 
 def get_app_dir():
     if getattr(sys, "frozen", False):
@@ -73,14 +125,6 @@ def load_image_unicode(filepath):
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
-def release_all_arrow_keys():
-    for k in ("up", "down", "left", "right"):
-        try:
-            pydirectinput.keyUp(k)
-        except Exception:
-            pass
-
-
 def safe_activate_window(win):
     """Đưa cửa sổ được chọn lên tiêu điểm (focus) để nhận phím điều khiển."""
     if win is None:
@@ -92,27 +136,32 @@ def safe_activate_window(win):
         if active is None or getattr(active, "_hWnd", None) != getattr(win, "_hWnd", None):
             win.activate()
     except Exception:
-        # pygetwindow đôi khi báo lỗi mã 0 trên Windows dù đã activate thành công
         pass
 
 
 class SacNuocBotApp:
     def __init__(self, root):
         self.root = root
-        self.app_title = "Tool Định Vị & Di Chuyển - Sặc Nước Online (15 Hàng × 13 Cột)"
+        self.app_title = "Tool Định Vị & Thao Tác Phím - Sặc Nước Online (15×13)"
         self.root.title(self.app_title)
-        self.root.geometry("1140x715")
-        self.root.minsize(1040, 660)
+        self.root.geometry("1180x765")
+        self.root.minsize(1080, 720)
         self.root.configure(bg="#1e222a")
 
         self.running = False
+        self.recording_key = False
         self.worker_thread = None
         self.lock = threading.Lock()
         self.map_grid = [row[:] for row in DEFAULT_MAP_GRID]
 
-        # Quản lý danh sách cửa sổ game & Handle (_hWnd) của cửa sổ đang chọn
-        self.window_map = {}       # label -> hwnd
-        self.selected_hwnd = None  # HWND của cửa sổ game đã chọn
+        # Theo dõi các phím đang giữ để nhả sạch khi bấm Dừng (F6)
+        self.held_keys = set()
+        self.last_action_time = 0.0
+        self.action_count = 0
+
+        # Quản lý danh sách cửa sổ game & Handle (_hWnd)
+        self.window_map = {}
+        self.selected_hwnd = None
 
         self.player_tpl = None
         self.bot_tpl = None
@@ -129,22 +178,32 @@ class SacNuocBotApp:
             "bot_conf": 0.0,
             "path": [],
             "next_dir": None,
+            "action_status": "Chưa thực hiện thao tác phím nào",
             "preview_rgb": None,
         }
 
+        # Biến điều khiển UI
         self.selected_win_var = tk.StringVar()
-        self.mode_var = tk.StringVar(value="detect_only")
+        self.mode_var = tk.StringVar(value="auto_move")
         self.threshold_var = tk.DoubleVar(value=0.62)
         self.player_offset_var = tk.IntVar(value=20)
         self.bot_offset_var = tk.IntVar(value=18)
         self.show_obstacles_var = tk.BooleanVar(value=True)
 
+        # Biến cấu hình thao tác phím khi tới Bot
+        self.action_enabled_var = tk.BooleanVar(value=True)
+        self.trigger_dist_var = tk.StringVar(value="exact")  # exact (0 ô) | adjacent (<= 1 ô)
+        self.action_keys_var = tk.StringVar(value="space")
+        self.key_hold_ms_var = tk.IntVar(value=80)
+        self.key_delay_ms_var = tk.IntVar(value=100)
+        self.action_cooldown_var = tk.DoubleVar(value=1.5)
+        self.action_once_var = tk.BooleanVar(value=False)
+
         self._build_ui()
         self.refresh_window_list(auto_pick=True)
         self._auto_load_default_templates()
 
-        self.root.bind("<F5>", lambda e: self.start_bot())
-        self.root.bind("<F6>", lambda e: self.stop_bot())
+        self.root.bind("<KeyPress>", self._on_global_key_press)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.root.after(50, self._refresh_ui)
@@ -154,28 +213,28 @@ class SacNuocBotApp:
         style.theme_use("clam")
         style.configure("TFrame", background="#1e222a")
         style.configure("Card.TFrame", background="#282c34", relief="flat")
-        style.configure("TLabel", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 10))
-        style.configure("Header.TLabel", background="#282c34", foreground="#61afef", font=("Segoe UI", 11, "bold"))
-        style.configure("BigVal.TLabel", background="#282c34", foreground="#98c379", font=("Segoe UI", 13, "bold"))
-        style.configure("TRadiobutton", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 10))
-        style.configure("TCheckbutton", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 10))
+        style.configure("TLabel", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 9))
+        style.configure("Header.TLabel", background="#282c34", foreground="#61afef", font=("Segoe UI", 10, "bold"))
+        style.configure("BigVal.TLabel", background="#282c34", foreground="#98c379", font=("Segoe UI", 12, "bold"))
+        style.configure("TRadiobutton", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 9))
+        style.configure("TCheckbutton", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 9))
 
-        main_container = ttk.Frame(self.root, padding=12)
+        main_container = ttk.Frame(self.root, padding=10)
         main_container.pack(fill=tk.BOTH, expand=True)
 
         # ================= CỘT TRÁI: BẢNG ĐIỀU KHIỂN =================
-        left_panel = ttk.Frame(main_container, width=410)
-        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 12))
+        left_panel = ttk.Frame(main_container, width=435)
+        left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         left_panel.pack_propagate(False)
 
         # 1. Card Chọn Cửa Sổ Game
-        card_game = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
-        card_game.pack(fill=tk.X, pady=(0, 8))
+        card_game = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
+        card_game.pack(fill=tk.X, pady=(0, 6))
 
         ttk.Label(card_game, text="1. CHỌN CỬA SỔ GAME THAO TÁC", style="Header.TLabel").pack(anchor="w")
 
         win_select_row = ttk.Frame(card_game, style="Card.TFrame")
-        win_select_row.pack(fill=tk.X, pady=(6, 4))
+        win_select_row.pack(fill=tk.X, pady=(4, 3))
 
         self.cbo_windows = ttk.Combobox(
             win_select_row,
@@ -183,7 +242,7 @@ class SacNuocBotApp:
             state="readonly",
             font=("Segoe UI", 9),
         )
-        self.cbo_windows.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.cbo_windows.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
         self.cbo_windows.bind("<<ComboboxSelected>>", self.on_window_selected)
 
         tk.Button(
@@ -192,11 +251,10 @@ class SacNuocBotApp:
             command=lambda: self.refresh_window_list(auto_pick=False),
             bg="#3a3f4b",
             fg="#61afef",
-            activebackground="#4b5263",
             relief="flat",
             font=("Segoe UI", 9, "bold"),
-            padx=8,
-            pady=3,
+            padx=7,
+            pady=2,
             cursor="hand2",
         ).pack(side=tk.RIGHT)
 
@@ -207,7 +265,7 @@ class SacNuocBotApp:
             fg="#e5c07b",
             font=("Segoe UI", 9, "bold"),
         )
-        self.lbl_game_status.pack(anchor="w", pady=(2, 6))
+        self.lbl_game_status.pack(anchor="w", pady=(1, 4))
 
         win_btn_row = ttk.Frame(card_game, style="Card.TFrame")
         win_btn_row.pack(fill=tk.X)
@@ -218,10 +276,9 @@ class SacNuocBotApp:
             command=self.test_focus_window,
             bg="#3a3f4b",
             fg="#e5c07b",
-            activebackground="#4b5263",
             relief="flat",
             font=("Segoe UI", 9),
-            pady=4,
+            pady=3,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
@@ -231,26 +288,27 @@ class SacNuocBotApp:
             command=self.capture_board_sample,
             bg="#3a3f4b",
             fg="#ffffff",
-            activebackground="#4b5263",
             relief="flat",
             font=("Segoe UI", 9),
-            pady=4,
+            pady=3,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
         # 2. Card Chọn Ảnh Mẫu
-        card_tpl = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
-        card_tpl.pack(fill=tk.X, pady=(0, 8))
+        card_tpl = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
+        card_tpl.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(card_tpl, text="2. ẢNH MẪU NHẬN DIỆN", style="Header.TLabel").pack(anchor="w", pady=(0, 6))
+        ttk.Label(card_tpl, text="2. ẢNH MẪU NHẬN DIỆN", style="Header.TLabel").pack(anchor="w", pady=(0, 4))
 
-        row_p = ttk.Frame(card_tpl, style="Card.TFrame")
-        row_p.pack(fill=tk.X, pady=3)
-        self.lbl_player_thumb = tk.Label(row_p, text="Chưa có", width=6, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
-        self.lbl_player_thumb.pack(side=tk.LEFT, padx=(0, 8))
+        tpl_row = ttk.Frame(card_tpl, style="Card.TFrame")
+        tpl_row.pack(fill=tk.X)
+
+        # Nút chọn Player
+        self.lbl_player_thumb = tk.Label(tpl_row, text="NV", width=4, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
+        self.lbl_player_thumb.pack(side=tk.LEFT, padx=(0, 4))
         tk.Button(
-            row_p,
-            text="Chọn ảnh Nhân vật (player.png)",
+            tpl_row,
+            text="Ảnh NV (player.png)",
             command=lambda: self.select_template("player"),
             bg="#3a3f4b",
             fg="#98c379",
@@ -258,15 +316,14 @@ class SacNuocBotApp:
             font=("Segoe UI", 9, "bold"),
             pady=6,
             cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
 
-        row_b = ttk.Frame(card_tpl, style="Card.TFrame")
-        row_b.pack(fill=tk.X, pady=3)
-        self.lbl_bot_thumb = tk.Label(row_b, text="Chưa có", width=6, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
-        self.lbl_bot_thumb.pack(side=tk.LEFT, padx=(0, 8))
+        # Nút chọn Bot
+        self.lbl_bot_thumb = tk.Label(tpl_row, text="BOT", width=4, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
+        self.lbl_bot_thumb.pack(side=tk.LEFT, padx=(0, 4))
         tk.Button(
-            row_b,
-            text="Chọn ảnh Bot (bot.png)",
+            tpl_row,
+            text="Ảnh Bot (bot.png)",
             command=lambda: self.select_template("bot"),
             bg="#3a3f4b",
             fg="#e06c75",
@@ -277,78 +334,208 @@ class SacNuocBotApp:
         ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # 3. Card Tọa Độ Thời Gian Thực
-        card_pos = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
-        card_pos.pack(fill=tk.X, pady=(0, 8))
+        card_pos = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
+        card_pos.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(card_pos, text="3. TỌA ĐỘ HIỆN TẠI (15 HÀNG × 13 CỘT)", style="Header.TLabel").pack(anchor="w", pady=(0, 4))
+        ttk.Label(card_pos, text="3. TỌA ĐỘ HIỆN TẠI (15 HÀNG × 13 CỘT)", style="Header.TLabel").pack(anchor="w", pady=(0, 2))
 
-        self.lbl_player_pos = ttk.Label(card_pos, text="Nhân vật: Hàng -- | Cột --", style="BigVal.TLabel")
-        self.lbl_player_pos.pack(anchor="w", pady=2)
+        pos_row = ttk.Frame(card_pos, style="Card.TFrame")
+        pos_row.pack(fill=tk.X)
+
+        self.lbl_player_pos = ttk.Label(pos_row, text="NV: Hàng -- | Cột --", style="BigVal.TLabel")
+        self.lbl_player_pos.pack(side=tk.LEFT)
 
         self.lbl_bot_pos = tk.Label(
-            card_pos, text="Bot: Hàng -- | Cột --", bg="#282c34", fg="#e06c75", font=("Segoe UI", 13, "bold")
+            pos_row, text="Bot: Hàng -- | Cột --", bg="#282c34", fg="#e06c75", font=("Segoe UI", 12, "bold")
         )
-        self.lbl_bot_pos.pack(anchor="w", pady=2)
+        self.lbl_bot_pos.pack(side=tk.RIGHT)
 
         self.lbl_path_info = ttk.Label(card_pos, text="Lộ trình: Chưa xác định")
-        self.lbl_path_info.pack(anchor="w", pady=(4, 0))
+        self.lbl_path_info.pack(anchor="w", pady=(2, 0))
 
-        # 4. Card Chế Độ & Tinh Chỉnh
-        card_cfg = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
-        card_cfg.pack(fill=tk.X, pady=(0, 8))
+        # 4. Card Cài Đặt Thao Tác Phím Khi Tới Bot
+        card_act = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
+        card_act.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(card_cfg, text="4. CHẾ ĐỘ & TINH CHỈNH", style="Header.TLabel").pack(anchor="w", pady=(0, 4))
+        act_head = ttk.Frame(card_act, style="Card.TFrame")
+        act_head.pack(fill=tk.X)
+        ttk.Label(act_head, text="4. THAO TÁC PHÍM KHI TỚI BOT", style="Header.TLabel").pack(side=tk.LEFT)
+        ttk.Checkbutton(act_head, text="Kích hoạt", variable=self.action_enabled_var).pack(side=tk.RIGHT)
 
+        # Điều kiện khoảng cách kích hoạt
+        trig_row = ttk.Frame(card_act, style="Card.TFrame")
+        trig_row.pack(fill=tk.X, pady=(4, 2))
+        ttk.Label(trig_row, text="Khi:").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Radiobutton(
-            card_cfg,
-            text="Chỉ định vị & vẽ đường (Không tự bấm phím)",
-            variable=self.mode_var,
-            value="detect_only",
-        ).pack(anchor="w", pady=2)
-
+            trig_row, text="Trùng ô Bot (0 ô)", variable=self.trigger_dist_var, value="exact"
+        ).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Radiobutton(
-            card_cfg,
-            text="Tự động di chuyển nhân vật tới Bot",
-            variable=self.mode_var,
-            value="auto_move",
-        ).pack(anchor="w", pady=2)
+            trig_row, text="Cạnh hoặc trùng Bot (≤ 1 ô)", variable=self.trigger_dist_var, value="adjacent"
+        ).pack(side=tk.LEFT)
+
+        # Ô nhập phím + nút Ghi phím + nút Test
+        key_row = ttk.Frame(card_act, style="Card.TFrame")
+        key_row.pack(fill=tk.X, pady=3)
+        ttk.Label(key_row, text="Phím:").pack(side=tk.LEFT, padx=(0, 4))
+
+        self.ent_keys = tk.Entry(
+            key_row,
+            textvariable=self.action_keys_var,
+            bg="#1e222a",
+            fg="#98c379",
+            insertbackground="#ffffff",
+            font=("Consolas", 10, "bold"),
+            relief="flat",
+        )
+        self.ent_keys.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3, padx=(0, 5))
+
+        self.btn_record_key = tk.Button(
+            key_row,
+            text="🎙 Ghi phím",
+            command=self.toggle_record_key,
+            bg="#3a3f4b",
+            fg="#e5c07b",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=3,
+            cursor="hand2",
+        )
+        self.btn_record_key.pack(side=tk.LEFT, padx=(0, 4))
+
+        tk.Button(
+            key_row,
+            text="▶ Test",
+            command=self.test_action_keys,
+            bg="#3a3f4b",
+            fg="#61afef",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        # Hàng nút thêm nhanh các phím phổ biến trong game
+        quick_row = ttk.Frame(card_act, style="Card.TFrame")
+        quick_row.pack(fill=tk.X, pady=(2, 4))
+        ttk.Label(quick_row, text="Thêm nhanh:").pack(side=tk.LEFT, padx=(0, 4))
+        for label_btn, key_val in [
+            ("Space", "space"),
+            ("Ctrl", "ctrl"),
+            ("1", "1"),
+            ("2", "2"),
+            ("3", "3"),
+            ("Enter", "enter"),
+        ]:
+            tk.Button(
+                quick_row,
+                text=label_btn,
+                command=lambda kv=key_val: self.append_quick_key(kv),
+                bg="#1e222a",
+                fg="#abb2bf",
+                relief="flat",
+                font=("Segoe UI", 8),
+                padx=5,
+                pady=1,
+                cursor="hand2",
+            ).pack(side=tk.LEFT, padx=2)
+
+        tk.Button(
+            quick_row,
+            text="Xóa",
+            command=lambda: self.action_keys_var.set(""),
+            bg="#3a3f4b",
+            fg="#e06c75",
+            relief="flat",
+            font=("Segoe UI", 8),
+            padx=5,
+            pady=1,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
+        # Hàng thông số thời gian giữ phím, độ trễ và hồi chiêu
+        timing_row = ttk.Frame(card_act, style="Card.TFrame")
+        timing_row.pack(fill=tk.X, pady=(1, 2))
+
+        ttk.Label(timing_row, text="Giữ(ms):").pack(side=tk.LEFT)
+        tk.Spinbox(
+            timing_row, from_=20, to=2000, increment=10, textvariable=self.key_hold_ms_var,
+            width=5, bg="#1e222a", fg="#ffffff"
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        ttk.Label(timing_row, text="Nghỉ(ms):").pack(side=tk.LEFT)
+        tk.Spinbox(
+            timing_row, from_=0, to=3000, increment=20, textvariable=self.key_delay_ms_var,
+            width=5, bg="#1e222a", fg="#ffffff"
+        ).pack(side=tk.LEFT, padx=(2, 8))
+
+        ttk.Label(timing_row, text="Lặp lại(s):").pack(side=tk.LEFT)
+        tk.Spinbox(
+            timing_row, from_=0.2, to=30.0, increment=0.2, format="%.1f", textvariable=self.action_cooldown_var,
+            width=5, bg="#1e222a", fg="#ffffff"
+        ).pack(side=tk.LEFT, padx=(2, 0))
+
+        ttk.Checkbutton(
+            card_act,
+            text="Chỉ bấm 1 lần khi tới Bot rồi tự dừng tool",
+            variable=self.action_once_var,
+        ).pack(anchor="w", pady=(2, 0))
+
+        self.lbl_action_status = tk.Label(
+            card_act,
+            text="Trạng thái phím: Chưa thực hiện",
+            bg="#282c34",
+            fg="#98c379",
+            font=("Segoe UI", 8, "italic"),
+        )
+        self.lbl_action_status.pack(anchor="w", pady=(2, 0))
+
+        # 5. Card Chế Độ & Tinh Chỉnh
+        card_cfg = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
+        card_cfg.pack(fill=tk.X, pady=(0, 6))
+
+        ttk.Label(card_cfg, text="5. CHẾ ĐỘ & TINH CHỈNH LƯỚI", style="Header.TLabel").pack(anchor="w", pady=(0, 2))
+
+        mode_row = ttk.Frame(card_cfg, style="Card.TFrame")
+        mode_row.pack(fill=tk.X)
+        ttk.Radiobutton(
+            mode_row, text="Tự di chuyển & bấm phím", variable=self.mode_var, value="auto_move"
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Radiobutton(
+            mode_row, text="Chỉ định vị (Xem thử)", variable=self.mode_var, value="detect_only"
+        ).pack(side=tk.LEFT)
 
         ttk.Checkbutton(
             card_cfg,
             text="Hiện dấu X vật cản trên lưới (Click ô để bật/tắt)",
             variable=self.show_obstacles_var,
-        ).pack(anchor="w", pady=(2, 6))
+        ).pack(anchor="w", pady=(2, 4))
 
-        grid_sliders = ttk.Frame(card_cfg, style="Card.TFrame")
-        grid_sliders.pack(fill=tk.X)
+        tune_row = ttk.Frame(card_cfg, style="Card.TFrame")
+        tune_row.pack(fill=tk.X)
 
-        ttk.Label(grid_sliders, text="Độ khớp mẫu:").grid(row=0, column=0, sticky="w", pady=2)
-        tk.Scale(
-            grid_sliders,
-            from_=0.45,
-            to=0.90,
-            resolution=0.01,
-            orient=tk.HORIZONTAL,
-            variable=self.threshold_var,
-            bg="#282c34",
-            fg="#e6edf3",
-            highlightthickness=0,
-            length=200,
-        ).grid(row=0, column=1, sticky="e")
-
-        ttk.Label(grid_sliders, text="Bù chân NV (px):").grid(row=1, column=0, sticky="w", pady=2)
+        ttk.Label(tune_row, text="Khớp:").pack(side=tk.LEFT)
         tk.Spinbox(
-            grid_sliders, from_=-20, to=50, textvariable=self.player_offset_var, width=8, bg="#1e222a", fg="#ffffff"
-        ).grid(row=1, column=1, sticky="w", padx=6)
+            tune_row, from_=0.45, to=0.95, increment=0.02, format="%.2f", textvariable=self.threshold_var,
+            width=5, bg="#1e222a", fg="#ffffff"
+        ).pack(side=tk.LEFT, padx=(2, 10))
 
-        ttk.Label(grid_sliders, text="Bù chân Bot (px):").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(tune_row, text="Bù chân NV:").pack(side=tk.LEFT)
         tk.Spinbox(
-            grid_sliders, from_=-20, to=50, textvariable=self.bot_offset_var, width=8, bg="#1e222a", fg="#ffffff"
-        ).grid(row=2, column=1, sticky="w", padx=6)
+            tune_row, from_=-20, to=50, textvariable=self.player_offset_var,
+            width=4, bg="#1e222a", fg="#ffffff"
+        ).pack(side=tk.LEFT, padx=(2, 10))
 
-        # 5. Nút Bắt Đầu / Dừng Lại
+        ttk.Label(tune_row, text="Bù chân Bot:").pack(side=tk.LEFT)
+        tk.Spinbox(
+            tune_row, from_=-20, to=50, textvariable=self.bot_offset_var,
+            width=4, bg="#1e222a", fg="#ffffff"
+        ).pack(side=tk.LEFT, padx=(2, 0))
+
+        # 6. Nút Bắt Đầu / Dừng Lại
         btn_box = ttk.Frame(left_panel)
-        btn_box.pack(fill=tk.X, pady=(4, 0))
+        btn_box.pack(fill=tk.X, pady=(2, 0))
 
         self.btn_start = tk.Button(
             btn_box,
@@ -359,7 +546,7 @@ class SacNuocBotApp:
             activebackground="#3fb950",
             font=("Segoe UI", 11, "bold"),
             relief="flat",
-            pady=10,
+            pady=9,
             cursor="hand2",
         )
         self.btn_start.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
@@ -373,7 +560,7 @@ class SacNuocBotApp:
             activebackground="#f85149",
             font=("Segoe UI", 11, "bold"),
             relief="flat",
-            pady=10,
+            pady=9,
             state=tk.DISABLED,
             cursor="hand2",
         )
@@ -405,8 +592,8 @@ class SacNuocBotApp:
             cursor="hand2",
         ).pack(side=tk.RIGHT)
 
-        self.canvas_w = 660
-        self.canvas_h = 560
+        self.canvas_w = 680
+        self.canvas_h = 610
         self.canvas = tk.Canvas(
             right_panel,
             width=self.canvas_w,
@@ -421,7 +608,7 @@ class SacNuocBotApp:
 
         self.lbl_footer = tk.Label(
             right_panel,
-            text="Mẹo: Chọn đúng cửa sổ game ở mục 1, sau đó bấm Bắt đầu (F5). Click ô trên lưới để bật/tắt vật cản.",
+            text="Mẹo: Nhập nhiều phím cách nhau bởi dấu phẩy (VD: space, ctrl hoặc 1, space). Bấm Test để thử ngay trên game.",
             bg="#282c34",
             fg="#abb2bf",
             font=("Segoe UI", 9),
@@ -429,9 +616,101 @@ class SacNuocBotApp:
         )
         self.lbl_footer.pack(fill=tk.X, pady=(6, 0))
 
+    # ================= CÀI ĐẶT & THỰC THI THAO TÁC PHÍM =================
+    def append_quick_key(self, key_name):
+        curr = self.action_keys_var.get().strip()
+        if not curr:
+            self.action_keys_var.set(key_name)
+        else:
+            self.action_keys_var.set(f"{curr}, {key_name}")
+
+    def toggle_record_key(self):
+        self.recording_key = not self.recording_key
+        if self.recording_key:
+            self.btn_record_key.configure(text="🔴 Nhấn phím...", bg="#da3633", fg="#ffffff")
+            self.lbl_footer.configure(text="Đang chờ bạn nhấn 1 phím bất kỳ trên bàn phím để thêm vào danh sách...")
+        else:
+            self.btn_record_key.configure(text="🎙 Ghi phím", bg="#3a3f4b", fg="#e5c07b")
+
+    def _on_global_key_press(self, event):
+        if self.recording_key:
+            mapped = normalize_key_name(event.keysym)
+            if mapped:
+                self.append_quick_key(mapped)
+                self.lbl_footer.configure(text=f"Đã ghi nhận phím: '{mapped}'")
+            self.recording_key = False
+            self.btn_record_key.configure(text="🎙 Ghi phím", bg="#3a3f4b", fg="#e5c07b")
+            return "break"
+
+        if event.keysym == "F5":
+            self.start_bot()
+        elif event.keysym == "F6":
+            self.stop_bot()
+
+    def _press_key_safely(self, key):
+        try:
+            self.held_keys.add(key)
+            pydirectinput.keyDown(key)
+        except Exception:
+            pass
+
+    def _release_key_safely(self, key):
+        try:
+            pydirectinput.keyUp(key)
+        except Exception:
+            pass
+        finally:
+            self.held_keys.discard(key)
+
+    def release_all_held_keys(self):
+        for k in list(self.held_keys) + ["up", "down", "left", "right"]:
+            try:
+                pydirectinput.keyUp(k)
+            except Exception:
+                pass
+        self.held_keys.clear()
+
+    def _execute_key_sequence(self, win, is_test=False):
+        keys = parse_key_sequence(self.action_keys_var.get())
+        if not keys:
+            return False
+
+        safe_activate_window(win)
+        if is_test:
+            time.sleep(0.15)
+
+        hold_sec = max(0.01, self.key_hold_ms_var.get() / 1000.0)
+        delay_sec = max(0.0, self.key_delay_ms_var.get() / 1000.0)
+
+        for idx, k in enumerate(keys):
+            if not is_test and not self.running:
+                break
+            self._press_key_safely(k)
+            time.sleep(hold_sec)
+            self._release_key_safely(k)
+            if idx < len(keys) - 1 and delay_sec > 0:
+                time.sleep(delay_sec)
+
+        self.action_count += 1
+        seq_display = " → ".join(k.upper() for k in keys)
+        with self.lock:
+            self.shared_state["action_status"] = f"Đã bấm: {seq_display} (lần #{self.action_count})"
+        return True
+
+    def test_action_keys(self):
+        win = self._find_game_window()
+        if not win:
+            messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước khi Test phím!")
+            return
+        keys = parse_key_sequence(self.action_keys_var.get())
+        if not keys:
+            messagebox.showwarning("Chưa nhập phím", "Vui lòng nhập ít nhất 1 phím ở mục 4 trước khi Test!")
+            return
+
+        threading.Thread(target=self._execute_key_sequence, args=(win, True), daemon=True).start()
+
     # ================= QUẢN LÝ CHỌN CỬA SỔ GAME =================
     def refresh_window_list(self, auto_pick=False):
-        """Quét toàn bộ cửa sổ đang mở trên Windows để đưa vào danh sách chọn."""
         all_wins = gw.getAllWindows()
         new_map = {}
         labels = []
@@ -482,7 +761,6 @@ class SacNuocBotApp:
         self._update_selected_window_status()
 
     def _find_game_window(self):
-        """Tìm đúng cửa sổ theo Handle (_hWnd) mà người dùng đã chọn."""
         if self.selected_hwnd is None:
             return None
         for w in gw.getAllWindows():
@@ -543,19 +821,19 @@ class SacNuocBotApp:
 
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
-        pil_img.thumbnail((42, 42))
+        pil_img.thumbnail((34, 34))
         tk_thumb = ImageTk.PhotoImage(pil_img)
 
         with self.lock:
             if kind == "player":
                 self.player_tpl = img
                 self.player_path = path
-                self.lbl_player_thumb.configure(image=tk_thumb, text="", width=44, height=44)
+                self.lbl_player_thumb.configure(image=tk_thumb, text="", width=36, height=36)
                 self.lbl_player_thumb.image = tk_thumb
             else:
                 self.bot_tpl = img
                 self.bot_path = path
-                self.lbl_bot_thumb.configure(image=tk_thumb, text="", width=44, height=44)
+                self.lbl_bot_thumb.configure(image=tk_thumb, text="", width=36, height=36)
                 self.lbl_bot_thumb.image = tk_thumb
 
     def reset_map_grid(self):
@@ -625,6 +903,7 @@ class SacNuocBotApp:
             safe_activate_window(win)
 
         self.running = True
+        self.last_action_time = 0.0
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_stop.configure(state=tk.NORMAL)
         self.cbo_windows.configure(state=tk.DISABLED)
@@ -634,7 +913,7 @@ class SacNuocBotApp:
 
     def stop_bot(self):
         self.running = False
-        release_all_arrow_keys()
+        self.release_all_held_keys()
         self.btn_start.configure(state=tk.NORMAL)
         self.btn_stop.configure(state=tk.DISABLED)
         self.cbo_windows.configure(state="readonly")
@@ -692,11 +971,18 @@ class SacNuocBotApp:
             return "down"
         return None
 
+    def _is_reached_bot(self, p_pos, b_pos):
+        if not p_pos or not b_pos:
+            return False
+        dist = abs(p_pos[0] - b_pos[0]) + abs(p_pos[1] - b_pos[1])
+        if self.trigger_dist_var.get() == "adjacent":
+            return dist <= 1
+        return dist == 0
+
     def _move_one_cell(self, sct, target_cell, timeout=1.4):
         win = self._find_game_window()
         if not win:
             return
-        # Đảm bảo cửa sổ game đang được focus trước khi gửi phím
         safe_activate_window(win)
 
         region = self._get_board_region(win)
@@ -714,7 +1000,7 @@ class SacNuocBotApp:
         if not key:
             return
 
-        pydirectinput.keyDown(key)
+        self._press_key_safely(key)
         start_t = time.time()
         try:
             while self.running and (time.time() - start_t < timeout):
@@ -735,19 +1021,13 @@ class SacNuocBotApp:
                         break
                 time.sleep(0.015)
         finally:
-            pydirectinput.keyUp(key)
+            self._release_key_safely(key)
 
     def _bot_loop(self):
         with mss.mss() as sct:
             while self.running:
                 win = self._find_game_window()
-                if not win:
-                    with self.lock:
-                        self.shared_state["game_found"] = False
-                    time.sleep(0.2)
-                    continue
-
-                if win.isMinimized or win.width < 100 or win.height < 100:
+                if not win or win.isMinimized or win.width < 100 or win.height < 100:
                     with self.lock:
                         self.shared_state["game_found"] = False
                     time.sleep(0.2)
@@ -810,14 +1090,33 @@ class SacNuocBotApp:
                     self.shared_state["next_dir"] = next_key
                     self.shared_state["preview_rgb"] = rgb_vis
 
-                if self.mode_var.get() == "auto_move" and len(path) > 1 and self.running:
-                    self._move_one_cell(sct, path[1])
+                # Xử lý di chuyển hoặc thực thi thao tác phím khi đạt khoảng cách tới Bot
+                if self.mode_var.get() == "auto_move" and p_pos and b_pos and self.running:
+                    if self._is_reached_bot(p_pos, b_pos):
+                        if self.action_enabled_var.get():
+                            now = time.time()
+                            cooldown = max(0.1, float(self.action_cooldown_var.get()))
+                            if now - self.last_action_time >= cooldown:
+                                executed = self._execute_key_sequence(win, is_test=False)
+                                self.last_action_time = time.time()
+                                if executed and self.action_once_var.get():
+                                    self.root.after(0, self.stop_bot)
+                                    break
+                        time.sleep(0.05)
+                    elif len(path) > 1:
+                        self._move_one_cell(sct, path[1])
+                    else:
+                        time.sleep(0.05)
                 else:
                     time.sleep(0.05)
 
-        release_all_arrow_keys()
+        self.release_all_held_keys()
 
     def _refresh_ui(self):
+        with self.lock:
+            act_txt = self.shared_state["action_status"]
+        self.lbl_action_status.configure(text=f"Trạng thái phím: {act_txt}")
+
         if not self.running:
             self._update_selected_window_status()
         else:
@@ -838,24 +1137,25 @@ class SacNuocBotApp:
             b_pos = st["bot_pos"]
             if p_pos:
                 self.lbl_player_pos.configure(
-                    text=f"Nhân vật: Hàng {p_pos[0]} | Cột {p_pos[1]}  ({int(st['player_conf']*100)}%)"
+                    text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(st['player_conf']*100)}%)"
                 )
             else:
-                self.lbl_player_pos.configure(text="Nhân vật: Không tìm thấy mẫu")
+                self.lbl_player_pos.configure(text="NV: Không tìm thấy mẫu")
 
             if b_pos:
                 self.lbl_bot_pos.configure(
-                    text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]}  ({int(st['bot_conf']*100)}%)"
+                    text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(st['bot_conf']*100)}%)"
                 )
             else:
                 self.lbl_bot_pos.configure(text="Bot: Không tìm thấy mẫu")
 
             path = st["path"]
             if p_pos and b_pos:
-                steps = max(0, len(path) - 1)
-                if steps == 0:
-                    self.lbl_path_info.configure(text="Lộ trình: Đã áp sát vị trí Bot!")
+                if self._is_reached_bot(p_pos, b_pos):
+                    keys_str = " → ".join(k.upper() for k in parse_key_sequence(self.action_keys_var.get()))
+                    self.lbl_path_info.configure(text=f"Lộ trình: Đã tới Bot! Đang kích hoạt [{keys_str}]")
                 else:
+                    steps = max(0, len(path) - 1)
                     dir_txt = DIRECTION_LABELS.get(st["next_dir"], "")
                     self.lbl_path_info.configure(text=f"Lộ trình: Còn {steps} bước → {dir_txt}")
             else:
@@ -899,7 +1199,7 @@ class SacNuocBotApp:
 
     def on_close(self):
         self.running = False
-        release_all_arrow_keys()
+        self.release_all_held_keys()
         self.root.destroy()
 
 
