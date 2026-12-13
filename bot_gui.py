@@ -40,7 +40,7 @@ DEFAULT_CELL_W = 51.0
 DEFAULT_CELL_H = 48.0
 
 # Lề hiển thị thêm xung quanh bàn cờ trên khung xem trước để dễ căn chỉnh 4 cạnh
-PREVIEW_PAD_PX = 28
+PREVIEW_PAD_PX = 36
 
 PW_RENDERFULLCONTENT = 0x00000002
 
@@ -144,7 +144,6 @@ def load_image_unicode(filepath):
 
 
 def get_client_screen_rect(hwnd):
-    """Lấy tọa độ màn hình (x, y, w, h) của vùng Client bên trong cửa sổ hwnd."""
     if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
         return None
     rect = wintypes.RECT()
@@ -159,7 +158,6 @@ def get_client_screen_rect(hwnd):
 
 
 def capture_window_client_printwindow(hwnd):
-    """Chụp trực tiếp vùng Client của cửa sổ game bằng Win32 PrintWindow (không bị cửa sổ tool đè lên)."""
     if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
         return None
     if ctypes.windll.user32.IsIconic(hwnd):
@@ -233,7 +231,6 @@ def capture_window_client_printwindow(hwnd):
 
 
 def safe_crop_with_pad(img, x, y, w, h):
-    """Cắt vùng (x, y, w, h) từ ảnh img, tự động bù viền đen nếu tọa độ vượt biên."""
     ih, iw = img.shape[:2]
     x1, y1 = int(round(x)), int(round(y))
     w_i, h_i = max(20, int(round(w))), max(20, int(round(h)))
@@ -270,8 +267,8 @@ class SacNuocBotApp:
         self.root = root
         self.app_title = "Tool Định Vị & Thao Tác Phím - Sặc Nước Online (15×13)"
         self.root.title(self.app_title)
-        self.root.geometry("1230x800")
-        self.root.minsize(1120, 750)
+        self.root.geometry("1250x820")
+        self.root.minsize(1140, 760)
         self.root.configure(bg="#1e222a")
 
         self.running = False
@@ -292,11 +289,18 @@ class SacNuocBotApp:
         self.player_path = ""
         self.bot_path = ""
 
-        # Trạng thái kéo chuột chỉnh lưới trên Canvas
-        self.drag_mode = None  # "move" | "resize"
+        # Bộ nhớ ảnh nền gần nhất & ảnh chụp sạch để căn chỉnh mượt 0ms
+        self.last_client_bgr = None
+        self.frozen_client_bgr = None
+        self.last_view_transform = None
+
+        # Trạng thái tương tác chuột trên Canvas
+        self.drag_mode = None  # "move" | "left" | "right" | "top" | "bottom" | "br"
         self.drag_start_px = (0, 0)
         self.drag_init_vals = (0.0, 0.0, 0.0, 0.0)
-        self.last_view_transform = None
+        self.two_click_step = 0  # 0: tắt, 1: chờ click góc trên-trái, 2: chờ click góc dưới-phải
+        self.two_click_pt1_client = None
+        self.hover_cursor_xy = None
 
         self.shared_state = {
             "game_found": False,
@@ -312,23 +316,21 @@ class SacNuocBotApp:
             "preview_rgb": None,
         }
 
-        # Biến UI chính
         self.selected_win_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="auto_move")
-        self.canvas_tool_var = tk.StringVar(value="calibrate")  # "calibrate" | "obstacle"
+        self.canvas_tool_var = tk.StringVar(value="calibrate")  # "calibrate" | "two_click" | "obstacle"
         self.pierce_window_var = tk.BooleanVar(value=True)
+        self.freeze_bg_var = tk.BooleanVar(value=False)
         self.threshold_var = tk.DoubleVar(value=0.62)
         self.player_offset_var = tk.IntVar(value=20)
         self.bot_offset_var = tk.IntVar(value=18)
         self.show_obstacles_var = tk.BooleanVar(value=True)
 
-        # Thông số tọa độ gốc & kích thước từng ô (pixel)
         self.origin_x_var = tk.DoubleVar(value=DEFAULT_ORIGIN_X)
         self.origin_y_var = tk.DoubleVar(value=DEFAULT_ORIGIN_Y)
         self.cell_w_var = tk.DoubleVar(value=DEFAULT_CELL_W)
         self.cell_h_var = tk.DoubleVar(value=DEFAULT_CELL_H)
 
-        # Biến cấu hình thao tác phím
         self.action_enabled_var = tk.BooleanVar(value=True)
         self.trigger_dist_var = tk.StringVar(value="exact")
         self.action_keys_var = tk.StringVar(value="space")
@@ -341,6 +343,9 @@ class SacNuocBotApp:
         self._build_ui()
         self.refresh_window_list(auto_pick=True)
         self._auto_load_default_templates()
+
+        # Vẽ khung lưới mặc định ngay từ đầu để luôn tương tác được dù chưa chụp game
+        self._render_from_current_frame()
 
         self.root.bind("<KeyPress>", self._on_global_key_press)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -387,17 +392,29 @@ class SacNuocBotApp:
             with open(self._config_file_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
             self.lbl_footer.configure(
-                text=f"Đã lưu kích thước ô: Gốc ({data['origin_x']}, {data['origin_y']}) | Ô ({data['cell_w']} × {data['cell_h']} px)"
+                text=f"✔ Đã lưu cấu hình lưới: Gốc ({data['origin_x']}, {data['origin_y']}) | Ô ({data['cell_w']} × {data['cell_h']} px)",
+                fg="#98c379",
             )
         except Exception as e:
             messagebox.showerror("Lỗi lưu cấu hình", str(e))
+
+    def nudge_grid(self, dx=0.0, dy=0.0, dw=0.0, dh=0.0):
+        if dx != 0.0:
+            self.origin_x_var.set(round(float(self.origin_x_var.get()) + dx, 1))
+        if dy != 0.0:
+            self.origin_y_var.set(round(float(self.origin_y_var.get()) + dy, 1))
+        if dw != 0.0:
+            self.cell_w_var.set(round(max(15.0, min(150.0, float(self.cell_w_var.get()) + dw)), 2))
+        if dh != 0.0:
+            self.cell_h_var.set(round(max(15.0, min(150.0, float(self.cell_h_var.get()) + dh)), 2))
+        self._render_from_current_frame()
 
     def auto_fit_grid_to_window(self):
         win = self._find_game_window()
         if not win:
             messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước!")
             return
-        rect = get_client_screen_rect(win)
+        rect = get_client_screen_rect(self.selected_hwnd)
         if not rect:
             return
         _, _, cw, ch = rect
@@ -407,8 +424,54 @@ class SacNuocBotApp:
         self.origin_y_var.set(round(DEFAULT_ORIGIN_Y * scale_y, 1))
         self.cell_w_var.set(round(DEFAULT_CELL_W * scale_x, 2))
         self.cell_h_var.set(round(DEFAULT_CELL_H * scale_y, 2))
+        self._render_from_current_frame()
         self.lbl_footer.configure(
-            text=f"Đã tự tính tỉ lệ theo cửa sổ ({cw}×{ch}): Ô {self.cell_w_var.get()} × {self.cell_h_var.get()} px"
+            text=f"Đã tự chia tỉ lệ theo cửa sổ ({cw}×{ch}): Ô {self.cell_w_var.get()} × {self.cell_h_var.get()} px",
+            fg="#61afef",
+        )
+
+    def start_two_click_calibration(self):
+        self.canvas_tool_var.set("two_click")
+        self.two_click_step = 1
+        self.two_click_pt1_client = None
+        self._render_from_current_frame()
+        self.lbl_footer.configure(
+            text="BƯỚC 1/2: Bấm chuột trái vào GÓC TRÊN-TRÁI của ô đầu tiên (Hàng 1, Cột 1) trên khung hình!",
+            fg="#e5c07b",
+        )
+
+    def capture_clean_snapshot_for_calibration(self):
+        """Ẩn tool 0.25s để chụp ảnh sạch 100% của cửa sổ game, sau đó khóa nền để căn chỉnh."""
+        win = self._find_game_window()
+        if not win:
+            messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước!")
+            return
+        if win.isMinimized:
+            messagebox.showwarning("Cửa sổ đang thu nhỏ", "Hãy mở cửa sổ game lên màn hình trước khi chụp!")
+            return
+
+        rect = get_client_screen_rect(self.selected_hwnd)
+        if not rect:
+            return
+
+        self.root.withdraw()
+        self.root.update()
+        time.sleep(0.25)
+        try:
+            with mss.mss() as local_sct:
+                region = {"left": rect[0], "top": rect[1], "width": rect[2], "height": rect[3]}
+                bgr = np.array(local_sct.grab(region))[:, :, :3].copy()
+        finally:
+            self.root.deiconify()
+            self.root.lift()
+
+        self.frozen_client_bgr = bgr
+        self.last_client_bgr = bgr
+        self.freeze_bg_var.set(True)
+        self._render_from_current_frame()
+        self.lbl_footer.configure(
+            text="✔ Đã chụp ảnh sạch và KHÓA NỀN! Giờ bạn có thể bấm '📍 Chấm 2 góc' hoặc kéo 4 cạnh lưới thoải mái.",
+            fg="#98c379",
         )
 
     def _build_ui(self):
@@ -426,7 +489,7 @@ class SacNuocBotApp:
         main_container.pack(fill=tk.BOTH, expand=True)
 
         # ================= CỘT TRÁI: BẢNG ĐIỀU KHIỂN =================
-        left_panel = ttk.Frame(main_container, width=455)
+        left_panel = ttk.Frame(main_container, width=465)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         left_panel.pack_propagate(False)
 
@@ -474,28 +537,34 @@ class SacNuocBotApp:
         chk_pierce_row.pack(fill=tk.X, pady=(0, 3))
         ttk.Checkbutton(
             chk_pierce_row,
-            text="Chụp xuyên cửa sổ (Không bị tool đè hình khi nằm trên game)",
+            text="Chụp xuyên cửa sổ (PrintWindow)",
             variable=self.pierce_window_var,
         ).pack(side=tk.LEFT)
+
+        ttk.Checkbutton(
+            chk_pierce_row,
+            text="Khóa ảnh nền",
+            variable=self.freeze_bg_var,
+        ).pack(side=tk.RIGHT)
 
         win_btn_row = ttk.Frame(card_game, style="Card.TFrame")
         win_btn_row.pack(fill=tk.X)
 
         tk.Button(
             win_btn_row,
-            text="🎯 Focus cửa sổ",
-            command=self.test_focus_window,
+            text="📸 Chụp ảnh sạch để căn lưới",
+            command=self.capture_clean_snapshot_for_calibration,
             bg="#3a3f4b",
-            fg="#e5c07b",
+            fg="#98c379",
             relief="flat",
-            font=("Segoe UI", 8),
+            font=("Segoe UI", 8, "bold"),
             pady=3,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
         tk.Button(
             win_btn_row,
-            text="📷 Chụp bàn cờ mẫu",
+            text="📷 Lưu ban_co_mau.png",
             command=self.capture_board_sample,
             bg="#3a3f4b",
             fg="#ffffff",
@@ -511,7 +580,7 @@ class SacNuocBotApp:
 
         grid_head = ttk.Frame(card_grid, style="Card.TFrame")
         grid_head.pack(fill=tk.X, pady=(0, 3))
-        ttk.Label(grid_head, text="2. TỰ ĐIỀU CHỈNH KÍCH THƯỚC Ô (15×13)", style="Header.TLabel").pack(side=tk.LEFT)
+        ttk.Label(grid_head, text="2. CĂN CHỈNH KÍCH THƯỚC Ô (15×13)", style="Header.TLabel").pack(side=tk.LEFT)
 
         tk.Button(
             grid_head,
@@ -528,82 +597,62 @@ class SacNuocBotApp:
 
         tk.Button(
             grid_head,
-            text="Tự khớp cửa sổ",
-            command=self.auto_fit_grid_to_window,
-            bg="#3a3f4b",
-            fg="#61afef",
+            text="📍 Chấm 2 góc",
+            command=self.start_two_click_calibration,
+            bg="#e5c07b",
+            fg="#1e222a",
             relief="flat",
-            font=("Segoe UI", 8),
-            padx=6,
+            font=("Segoe UI", 8, "bold"),
+            padx=7,
             pady=1,
             cursor="hand2",
         ).pack(side=tk.RIGHT)
 
-        # Hàng 1: Tọa độ góc trên-trái (Gốc X, Gốc Y)
+        # Hàng 1: Gốc Trái X & Gốc Trên Y kèm nút -/+
         origin_row = ttk.Frame(card_grid, style="Card.TFrame")
         origin_row.pack(fill=tk.X, pady=2)
 
-        ttk.Label(origin_row, text="Gốc Trái X:").pack(side=tk.LEFT)
+        ttk.Label(origin_row, text="Gốc X:").pack(side=tk.LEFT)
+        tk.Button(origin_row, text="-", command=lambda: self.nudge_grid(dx=-0.5), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(3, 1))
         tk.Spinbox(
-            origin_row,
-            from_=-200.0,
-            to=600.0,
-            increment=0.5,
-            format="%.1f",
-            textvariable=self.origin_x_var,
-            width=6,
-            bg="#1e222a",
-            fg="#61afef",
-            font=("Consolas", 9, "bold"),
-        ).pack(side=tk.LEFT, padx=(4, 14))
+            origin_row, from_=-200.0, to=600.0, increment=0.5, format="%.1f",
+            textvariable=self.origin_x_var, command=self._render_from_current_frame,
+            width=6, bg="#1e222a", fg="#61afef", font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(origin_row, text="+", command=lambda: self.nudge_grid(dx=0.5), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(1, 10))
 
-        ttk.Label(origin_row, text="Gốc Trên Y:").pack(side=tk.LEFT)
+        ttk.Label(origin_row, text="Gốc Y:").pack(side=tk.LEFT)
+        tk.Button(origin_row, text="-", command=lambda: self.nudge_grid(dy=-0.5), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(3, 1))
         tk.Spinbox(
-            origin_row,
-            from_=-200.0,
-            to=600.0,
-            increment=0.5,
-            format="%.1f",
-            textvariable=self.origin_y_var,
-            width=6,
-            bg="#1e222a",
-            fg="#61afef",
-            font=("Consolas", 9, "bold"),
-        ).pack(side=tk.LEFT, padx=(4, 0))
+            origin_row, from_=-200.0, to=600.0, increment=0.5, format="%.1f",
+            textvariable=self.origin_y_var, command=self._render_from_current_frame,
+            width=6, bg="#1e222a", fg="#61afef", font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(origin_row, text="+", command=lambda: self.nudge_grid(dy=0.5), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(1, 0))
 
-        # Hàng 2: Kích thước từng ô (Ô Rộng px, Ô Cao px)
+        # Hàng 2: Ô Rộng & Ô Cao kèm nút -/+
         cell_row = ttk.Frame(card_grid, style="Card.TFrame")
         cell_row.pack(fill=tk.X, pady=2)
 
-        ttk.Label(cell_row, text="Ô Rộng (px):").pack(side=tk.LEFT)
+        ttk.Label(cell_row, text="Rộng:").pack(side=tk.LEFT)
+        tk.Button(cell_row, text="-", command=lambda: self.nudge_grid(dw=-0.1), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(5, 1))
         tk.Spinbox(
-            cell_row,
-            from_=15.0,
-            to=150.0,
-            increment=0.1,
-            format="%.2f",
-            textvariable=self.cell_w_var,
-            width=6,
-            bg="#1e222a",
-            fg="#98c379",
-            font=("Consolas", 9, "bold"),
-        ).pack(side=tk.LEFT, padx=(4, 10))
+            cell_row, from_=15.0, to=150.0, increment=0.1, format="%.2f",
+            textvariable=self.cell_w_var, command=self._render_from_current_frame,
+            width=6, bg="#1e222a", fg="#98c379", font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(cell_row, text="+", command=lambda: self.nudge_grid(dw=0.1), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(1, 10))
 
-        ttk.Label(cell_row, text="Ô Cao (px):").pack(side=tk.LEFT)
+        ttk.Label(cell_row, text="Cao:").pack(side=tk.LEFT)
+        tk.Button(cell_row, text="-", command=lambda: self.nudge_grid(dh=-0.1), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(8, 1))
         tk.Spinbox(
-            cell_row,
-            from_=15.0,
-            to=150.0,
-            increment=0.1,
-            format="%.2f",
-            textvariable=self.cell_h_var,
-            width=6,
-            bg="#1e222a",
-            fg="#98c379",
-            font=("Consolas", 9, "bold"),
-        ).pack(side=tk.LEFT, padx=(4, 0))
+            cell_row, from_=15.0, to=150.0, increment=0.1, format="%.2f",
+            textvariable=self.cell_h_var, command=self._render_from_current_frame,
+            width=6, bg="#1e222a", fg="#98c379", font=("Consolas", 9, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Button(cell_row, text="+", command=lambda: self.nudge_grid(dh=0.1), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(1, 4))
 
-        self.lbl_total_board = ttk.Label(cell_row, text="→ 765×624")
+        self.lbl_total_board = ttk.Label(cell_row, text="765×624")
         self.lbl_total_board.pack(side=tk.RIGHT)
 
         # 3. Card Chọn Ảnh Mẫu & Tọa Độ
@@ -865,85 +914,190 @@ class SacNuocBotApp:
         top_bar = ttk.Frame(right_panel, style="Card.TFrame")
         top_bar.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(top_bar, text="CHUỘT TRÊN LƯỚI:", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(top_bar, text="CHUỘT:", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 4))
 
         ttk.Radiobutton(
             top_bar,
-            text="📐 Kéo chỉnh ô",
+            text="📐 Kéo 4 cạnh / dời lưới",
             variable=self.canvas_tool_var,
             value="calibrate",
-        ).pack(side=tk.LEFT, padx=(0, 8))
+            command=self._on_tool_mode_changed,
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Radiobutton(
             top_bar,
-            text="🧱 Đặt/xóa vật cản (X)",
+            text="📍 Chấm 2 góc",
+            variable=self.canvas_tool_var,
+            value="two_click",
+            command=self.start_two_click_calibration,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Radiobutton(
+            top_bar,
+            text="🧱 Vật cản (X)",
             variable=self.canvas_tool_var,
             value="obstacle",
-        ).pack(side=tk.LEFT, padx=(0, 8))
+            command=self._on_tool_mode_changed,
+        ).pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Checkbutton(
             top_bar,
             text="Hiện X",
             variable=self.show_obstacles_var,
+            command=self._render_from_current_frame,
         ).pack(side=tk.LEFT)
 
         tk.Button(
             top_bar,
-            text="↺ Reset vật cản",
+            text="↺ Reset X",
             command=self.reset_map_grid,
             bg="#3a3f4b",
             fg="#e6edf3",
             relief="flat",
             font=("Segoe UI", 8),
-            padx=7,
+            padx=6,
             pady=2,
             cursor="hand2",
         ).pack(side=tk.RIGHT)
 
-        self.canvas_w = 710
-        self.canvas_h = 640
+        self.canvas_w = 720
+        self.canvas_h = 650
         self.canvas = tk.Canvas(
             right_panel,
             width=self.canvas_w,
             height=self.canvas_h,
             bg="#14171d",
-            highlightthickness=1,
+            highlightthickness=2,
             highlightbackground="#3a3f4b",
             cursor="crosshair",
+            takefocus=True,
         )
         self.canvas.pack(pady=4)
+        self.canvas.bind("<Motion>", self.on_canvas_mouse_move)
         self.canvas.bind("<ButtonPress-1>", self.on_canvas_mouse_down)
         self.canvas.bind("<B1-Motion>", self.on_canvas_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self.on_canvas_mouse_up)
         self.canvas.bind("<MouseWheel>", self.on_canvas_wheel)
+        self.canvas.bind("<KeyPress>", self.on_canvas_key_nudge)
 
         self.lbl_footer = tk.Label(
             right_panel,
-            text="Mẹo: Ở chế độ 'Kéo chỉnh ô', kéo bên trong lưới để dời vị trí, kéo chấm vàng ở góc dưới-phải Hàng 15 Cột 13 để chỉnh kích thước ô!",
+            text="Cách dễ nhất: Bấm '📸 Chụp ảnh sạch để căn lưới' → bấm '📍 Chấm 2 góc' rồi click góc trên-trái và góc dưới-phải bàn cờ!",
             bg="#282c34",
-            fg="#abb2bf",
-            font=("Segoe UI", 9),
+            fg="#e5c07b",
+            font=("Segoe UI", 9, "bold"),
             anchor="w",
         )
         self.lbl_footer.pack(fill=tk.X, pady=(6, 0))
 
-    # ================= TƯƠNG TÁC CHUỘT TRỰC TIẾP TRÊN LƯỚI =================
-    def on_canvas_mouse_down(self, event):
+    def _on_tool_mode_changed(self):
+        self.two_click_step = 0
+        self.two_click_pt1_client = None
+        self._render_from_current_frame()
+
+    # ================= TƯƠNG TÁC CHUỘT & PHÍM TRỰC TIẾP TRÊN LƯỚI =================
+    def _canvas_to_client_xy(self, cx, cy, tf):
+        ox, oy, _, _ = self._get_grid_params()
+        pad = PREVIEW_PAD_PX
+        img_x = (cx - tf["margin_x"]) / tf["scale_x"]
+        img_y = (cy - tf["margin_y"]) / tf["scale_y"]
+        client_x = (ox - pad) + img_x
+        client_y = (oy - pad) + img_y
+        return client_x, client_y
+
+    def _detect_drag_zone(self, x, y, tf):
+        gx0, gy0 = tf["grid_origin_canvas"]
+        gw_c, gh_c = tf["grid_size_canvas"]
+        gx1, gy1 = gx0 + gw_c, gy0 + gh_c
+        tol = 18
+
+        near_left = abs(x - gx0) <= tol and (gy0 - tol <= y <= gy1 + tol)
+        near_right = abs(x - gx1) <= tol and (gy0 - tol <= y <= gy1 + tol)
+        near_top = abs(y - gy0) <= tol and (gx0 - tol <= x <= gx1 + tol)
+        near_bottom = abs(y - gy1) <= tol and (gx0 - tol <= x <= gx1 + tol)
+
+        if near_right and near_bottom:
+            return "br", "sizing"
+        if near_left:
+            return "left", "sb_h_double_arrow"
+        if near_right:
+            return "right", "sb_h_double_arrow"
+        if near_top:
+            return "top", "sb_v_double_arrow"
+        if near_bottom:
+            return "bottom", "sb_v_double_arrow"
+        if gx0 <= x <= gx1 and gy0 <= y <= gy1:
+            return "move", "fleur"
+        return "move", "crosshair"
+
+    def on_canvas_mouse_move(self, event):
+        self.hover_cursor_xy = (event.x, event.y)
         tf = self.last_view_transform
         if not tf:
             return
 
-        if self.canvas_tool_var.get() == "obstacle":
-            self._toggle_obstacle_at_canvas(event.x, event.y, tf)
+        mode = self.canvas_tool_var.get()
+        if mode == "two_click" and self.two_click_step in (1, 2):
+            self.canvas.configure(cursor="tcross")
+            self._render_from_current_frame()
+        elif mode == "calibrate" and not self.drag_mode:
+            _, cur = self._detect_drag_zone(event.x, event.y, tf)
+            self.canvas.configure(cursor=cur)
+        elif mode == "obstacle":
+            self.canvas.configure(cursor="hand2")
+
+    def on_canvas_mouse_down(self, event):
+        self.canvas.focus_set()
+        tf = self.last_view_transform
+        if not tf:
             return
 
-        # Chế độ "calibrate": kiểm tra xem người dùng bấm vào chấm góc dưới-phải hay bấm trong lưới
-        hx, hy = tf["handle_xy"]
-        if abs(event.x - hx) <= 14 and abs(event.y - hy) <= 14:
-            self.drag_mode = "resize"
-        else:
-            self.drag_mode = "move"
+        mode = self.canvas_tool_var.get()
 
+        # 1. Chế độ chấm 2 góc bản đồ
+        if mode == "two_click":
+            client_pt = self._canvas_to_client_xy(event.x, event.y, tf)
+            if self.two_click_step == 1:
+                self.two_click_pt1_client = client_pt
+                self.two_click_step = 2
+                self._render_from_current_frame()
+                self.lbl_footer.configure(
+                    text=f"BƯỚC 2/2: Đã ghi góc trên-trái ({client_pt[0]:.1f}, {client_pt[1]:.1f}). Hãy click vào GÓC DƯỚI-PHẢI ô (Hàng 15, Cột 13)!",
+                    fg="#61afef",
+                )
+            elif self.two_click_step == 2 and self.two_click_pt1_client is not None:
+                x1, y1 = self.two_click_pt1_client
+                x2, y2 = client_pt
+                left_x, right_x = min(x1, x2), max(x1, x2)
+                top_y, bottom_y = min(y1, y2), max(y1, y2)
+
+                new_cw = max(15.0, min(150.0, (right_x - left_x) / SO_HANG))
+                new_ch = max(15.0, min(150.0, (bottom_y - top_y) / SO_COT))
+
+                self.origin_x_var.set(round(left_x, 1))
+                self.origin_y_var.set(round(top_y, 1))
+                self.cell_w_var.set(round(new_cw, 2))
+                self.cell_h_var.set(round(new_ch, 2))
+
+                self.two_click_step = 0
+                self.two_click_pt1_client = None
+                self.canvas_tool_var.set("calibrate")
+                self._render_from_current_frame()
+                self.lbl_footer.configure(
+                    text=f"✔ Đã tự tính xong: Gốc ({left_x:.1f}, {top_y:.1f}) | Ô ({new_cw:.2f} × {new_ch:.2f} px). Bấm '💾 Lưu' để lưu lại!",
+                    fg="#98c379",
+                )
+            return
+
+        # 2. Chế độ đặt/xóa vật cản X
+        if mode == "obstacle":
+            self._toggle_obstacle_at_canvas(event.x, event.y, tf)
+            self._render_from_current_frame()
+            return
+
+        # 3. Chế độ kéo 4 cạnh hoặc dời toàn bộ lưới
+        zone, _ = self._detect_drag_zone(event.x, event.y, tf)
+        self.drag_mode = zone
         self.drag_start_px = (event.x, event.y)
         self.drag_init_vals = (
             float(self.origin_x_var.get()),
@@ -956,28 +1110,48 @@ class SacNuocBotApp:
         if not self.drag_mode or not self.last_view_transform:
             return
         tf = self.last_view_transform
-        dx_canvas = event.x - self.drag_start_px[0]
-        dy_canvas = event.y - self.drag_start_px[1]
-
-        dx_client = dx_canvas / tf["scale_x"]
-        dy_client = dy_canvas / tf["scale_y"]
+        dx_client = (event.x - self.drag_start_px[0]) / tf["scale_x"]
+        dy_client = (event.y - self.drag_start_px[1]) / tf["scale_y"]
 
         ox0, oy0, cw0, ch0 = self.drag_init_vals
+        board_w0 = cw0 * SO_HANG
+        board_h0 = ch0 * SO_COT
 
         if self.drag_mode == "move":
             self.origin_x_var.set(round(ox0 + dx_client, 1))
             self.origin_y_var.set(round(oy0 + dy_client, 1))
-        elif self.drag_mode == "resize":
-            new_cw = max(15.0, min(150.0, cw0 + dx_client / SO_HANG))
-            new_ch = max(15.0, min(150.0, ch0 + dy_client / SO_COT))
+        elif self.drag_mode == "right":
+            new_cw = max(15.0, min(150.0, (board_w0 + dx_client) / SO_HANG))
+            self.cell_w_var.set(round(new_cw, 2))
+        elif self.drag_mode == "bottom":
+            new_ch = max(15.0, min(150.0, (board_h0 + dy_client) / SO_COT))
+            self.cell_h_var.set(round(new_ch, 2))
+        elif self.drag_mode == "br":
+            new_cw = max(15.0, min(150.0, (board_w0 + dx_client) / SO_HANG))
+            new_ch = max(15.0, min(150.0, (board_h0 + dy_client) / SO_COT))
             self.cell_w_var.set(round(new_cw, 2))
             self.cell_h_var.set(round(new_ch, 2))
+        elif self.drag_mode == "left":
+            new_w = max(15.0 * SO_HANG, board_w0 - dx_client)
+            actual_dx = board_w0 - new_w
+            self.origin_x_var.set(round(ox0 + actual_dx, 1))
+            self.cell_w_var.set(round(new_w / SO_HANG, 2))
+        elif self.drag_mode == "top":
+            new_h = max(15.0 * SO_COT, board_h0 - dy_client)
+            actual_dy = board_h0 - new_h
+            self.origin_y_var.set(round(oy0 + actual_dy, 1))
+            self.cell_h_var.set(round(new_h / SO_COT, 2))
+
+        # Vẽ lại ngay lập tức (0ms) để kéo mượt như thật
+        self._render_from_current_frame()
 
     def on_canvas_mouse_up(self, event):
         if self.drag_mode:
             self.drag_mode = None
+            self._render_from_current_frame()
             self.lbl_footer.configure(
-                text=f"Vị trí gốc: ({self.origin_x_var.get()}, {self.origin_y_var.get()}) | Kích thước 1 ô: {self.cell_w_var.get()} × {self.cell_h_var.get()} px (Bấm 💾 Lưu để giữ lại)"
+                text=f"Gốc: ({self.origin_x_var.get()}, {self.origin_y_var.get()}) | Ô: {self.cell_w_var.get()} × {self.cell_h_var.get()} px (Bấm 💾 Lưu để giữ lại)",
+                fg="#abb2bf",
             )
 
     def on_canvas_wheel(self, event):
@@ -985,9 +1159,30 @@ class SacNuocBotApp:
             return
         step = 0.2 if event.delta > 0 else -0.2
         if event.state & 0x0001:  # Giữ Shift: chỉnh chiều cao ô
-            self.cell_h_var.set(round(max(15.0, min(150.0, float(self.cell_h_var.get()) + step)), 2))
+            self.nudge_grid(dh=step)
         else:  # Mặc định: chỉnh chiều rộng ô
-            self.cell_w_var.set(round(max(15.0, min(150.0, float(self.cell_w_var.get()) + step)), 2))
+            self.nudge_grid(dw=step)
+
+    def on_canvas_key_nudge(self, event):
+        if self.recording_key:
+            return
+        ctrl = bool(event.state & 0x0004)
+        shift = bool(event.state & 0x0001)
+        step_move = 2.0 if shift else 0.5
+        step_size = 0.5 if shift else 0.1
+
+        if event.keysym == "Left":
+            self.nudge_grid(dw=-step_size) if ctrl else self.nudge_grid(dx=-step_move)
+            return "break"
+        if event.keysym == "Right":
+            self.nudge_grid(dw=step_size) if ctrl else self.nudge_grid(dx=step_move)
+            return "break"
+        if event.keysym == "Up":
+            self.nudge_grid(dh=-step_size) if ctrl else self.nudge_grid(dy=-step_move)
+            return "break"
+        if event.keysym == "Down":
+            self.nudge_grid(dh=step_size) if ctrl else self.nudge_grid(dy=step_move)
+            return "break"
 
     def _toggle_obstacle_at_canvas(self, cx, cy, tf):
         gx0, gy0 = tf["grid_origin_canvas"]
@@ -1003,7 +1198,7 @@ class SacNuocBotApp:
             self.map_grid[cot - 1][hang - 1] = 0 if self.map_grid[cot - 1][hang - 1] == 1 else 1
             state = "VẬT CẢN" if self.map_grid[cot - 1][hang - 1] == 1 else "ĐƯỜNG TRỐNG"
 
-        self.lbl_footer.configure(text=f"Đã đổi ô [Hàng {hang}, Cột {cot}] thành: {state}")
+        self.lbl_footer.configure(text=f"Đã đổi ô [Hàng {hang}, Cột {cot}] thành: {state}", fg="#61afef")
 
     # ================= CÀI ĐẶT & THỰC THI THAO TÁC PHÍM =================
     def append_quick_key(self, key_name):
@@ -1148,6 +1343,8 @@ class SacNuocBotApp:
     def on_window_selected(self, event=None):
         label = self.selected_win_var.get()
         self.selected_hwnd = self.window_map.get(label)
+        self.freeze_bg_var.set(False)
+        self.frozen_client_bgr = None
         self._update_selected_window_status()
 
     def _find_game_window(self):
@@ -1176,17 +1373,7 @@ class SacNuocBotApp:
                 text="● Chưa chọn cửa sổ hoặc cửa sổ đã đóng (bấm Làm mới)", fg="#e06c75"
             )
 
-    def test_focus_window(self):
-        win = self._find_game_window()
-        if not win:
-            messagebox.showwarning("Chưa chọn cửa sổ", "Vui lòng chọn cửa sổ game trong danh sách trước!")
-            return
-        safe_activate_window(win)
-        self.lbl_footer.configure(text=f"Đã đưa cửa sổ '{win.title}' lên phía trước.")
-
-    # ================= CHỤP CỬA SỔ GAME (XUYÊN CỬA SỔ HOẶC MÀN HÌNH) =================
     def _grab_client_bgr(self, win, sct=None):
-        """Chụp vùng Client của game. Ưu tiên PrintWindow để không bị cửa sổ tool che khuất."""
         hwnd = getattr(win, "_hWnd", None)
         if self.pierce_window_var.get() and hwnd:
             img = capture_window_client_printwindow(hwnd)
@@ -1256,6 +1443,7 @@ class SacNuocBotApp:
     def reset_map_grid(self):
         with self.lock:
             self.map_grid = [row[:] for row in DEFAULT_MAP_GRID]
+        self._render_from_current_frame()
         self.lbl_footer.configure(text="Đã khôi phục ma trận vật cản ban đầu.")
 
     def capture_board_sample(self):
@@ -1263,23 +1451,22 @@ class SacNuocBotApp:
         if not win:
             messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước khi chụp bàn cờ!")
             return
-        client_bgr = self._grab_client_bgr(win)
+        client_bgr = self.frozen_client_bgr if (self.freeze_bg_var.get() and self.frozen_client_bgr is not None) else self._grab_client_bgr(win)
         ox, oy, cw, ch = self._get_grid_params()
         board_img = safe_crop_with_pad(client_bgr, ox, oy, cw * SO_HANG, ch * SO_COT)
         save_path = os.path.join(get_app_dir(), "ban_co_mau.png")
         cv2.imencode(".png", board_img)[1].tofile(save_path)
         messagebox.showinfo(
             "Đã chụp bàn cờ",
-            f"Đã chụp bàn cờ (xuyên cửa sổ, không bị tool đè) và lưu tại:\n{save_path}\n\nBạn có thể mở file này để cắt nhân vật thành player.png và bot thành bot.png.",
+            f"Đã lưu bàn cờ tại:\n{save_path}\n\nBạn có thể mở file này để cắt nhân vật thành player.png và bot thành bot.png.",
         )
 
-    # ================= PHÂN TÍCH KHUNG HÌNH & LỘ TRÌNH =================
+    # ================= PHÂN TÍCH KHUNG HÌNH & VẼ LƯỚI =================
     def _analyze_client_frame(self, client_bgr):
         ox, oy, tile_w, tile_h = self._get_grid_params()
         board_w = tile_w * SO_HANG
         board_h = tile_h * SO_COT
 
-        # Cắt vùng bàn cờ chính xác để nhận diện mẫu
         board_img = safe_crop_with_pad(client_bgr, ox, oy, board_w, board_h)
 
         thresh = self.threshold_var.get()
@@ -1295,7 +1482,6 @@ class SacNuocBotApp:
         path = self._bfs_path(grid_copy, p_pos, b_pos) if (p_pos and b_pos) else []
         next_key = self._get_dir_key(path[0], path[1]) if len(path) > 1 else None
 
-        # Cắt khung xem trước có thêm lề PREVIEW_PAD_PX xung quanh để dễ thấy 4 mép tường khi chỉnh ô
         pad = PREVIEW_PAD_PX
         vis = safe_crop_with_pad(client_bgr, ox - pad, oy - pad, board_w + pad * 2, board_h + pad * 2)
 
@@ -1335,23 +1521,38 @@ class SacNuocBotApp:
 
         return vis, p_pos, b_pos, p_conf, b_conf, path, next_key
 
-    # ================= VÒNG LẶP XEM TRƯỚC KHI CHƯA BẤM BẮT ĐẦU =================
+    def _render_from_current_frame(self):
+        """Vẽ lại khung lưới ngay lập tức từ ảnh đang có (không chờ chụp lại)."""
+        src_bgr = None
+        if self.freeze_bg_var.get() and self.frozen_client_bgr is not None:
+            src_bgr = self.frozen_client_bgr
+        elif self.last_client_bgr is not None:
+            src_bgr = self.last_client_bgr
+        else:
+            src_bgr = np.full((768, 1024, 3), 30, dtype=np.uint8)
+
+        vis, p_pos, b_pos, p_conf, b_conf, _, _ = self._analyze_client_frame(src_bgr)
+        rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+        self._draw_canvas_with_rulers(rgb_vis)
+        if p_pos:
+            self.lbl_player_pos.configure(text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(p_conf*100)}%)")
+        if b_pos:
+            self.lbl_bot_pos.configure(text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(b_conf*100)}%)")
+
     def _idle_preview_loop(self):
         if not self.running:
-            win = self._find_game_window()
-            if win and not win.isMinimized and win.width > 100 and win.height > 100:
-                try:
-                    client_bgr = self._grab_client_bgr(win)
-                    vis, p_pos, b_pos, p_conf, b_conf, _, _ = self._analyze_client_frame(client_bgr)
-                    rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
-                    self._draw_canvas_with_rulers(rgb_vis)
-                    if p_pos:
-                        self.lbl_player_pos.configure(text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(p_conf*100)}%)")
-                    if b_pos:
-                        self.lbl_bot_pos.configure(text=f"Bot: Hàng {b_pos[0]} | Cột {b_pos[1]} ({int(b_conf*100)}%)")
-                except Exception:
-                    pass
-        self.root.after(180, self._idle_preview_loop)
+            if self.freeze_bg_var.get() and self.frozen_client_bgr is not None:
+                self._render_from_current_frame()
+            else:
+                win = self._find_game_window()
+                if win and not win.isMinimized and win.width > 100 and win.height > 100:
+                    try:
+                        client_bgr = self._grab_client_bgr(win)
+                        self.last_client_bgr = client_bgr
+                        self._render_from_current_frame()
+                    except Exception:
+                        pass
+        self.root.after(160, self._idle_preview_loop)
 
     # ================= ĐIỀU KHIỂN LUỒNG CHẠY & DI CHUYỂN =================
     def start_bot(self):
@@ -1368,6 +1569,7 @@ class SacNuocBotApp:
             )
             return
 
+        self.freeze_bg_var.set(False)
         if self.mode_var.get() == "auto_move":
             safe_activate_window(win)
 
@@ -1501,6 +1703,7 @@ class SacNuocBotApp:
                     continue
 
                 client_bgr = self._grab_client_bgr(win, sct)
+                self.last_client_bgr = client_bgr
                 ch, cw = client_bgr.shape[:2]
                 vis, p_pos, b_pos, p_conf, b_conf, path, next_key = self._analyze_client_frame(client_bgr)
                 rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
@@ -1540,7 +1743,7 @@ class SacNuocBotApp:
 
     def _refresh_ui(self):
         ox, oy, tile_w, tile_h = self._get_grid_params()
-        self.lbl_total_board.configure(text=f"→ {int(round(tile_w * SO_HANG))}×{int(round(tile_h * SO_COT))}")
+        self.lbl_total_board.configure(text=f"{int(round(tile_w * SO_HANG))}×{int(round(tile_h * SO_COT))}")
 
         with self.lock:
             act_txt = self.shared_state["action_status"]
@@ -1611,7 +1814,7 @@ class SacNuocBotApp:
         self.canvas.create_image(margin_x, margin_y, anchor="nw", image=tk_img)
         self.canvas.image = tk_img
 
-        _, _, tile_w, tile_h = self._get_grid_params()
+        ox, oy, tile_w, tile_h = self._get_grid_params()
         pad = PREVIEW_PAD_PX
 
         gx0 = margin_x + pad * scale_x
@@ -1624,8 +1827,12 @@ class SacNuocBotApp:
         # Vẽ lưới 15x13 chồng lên vùng sàn đấu
         for h in range(SO_HANG + 1):
             x = gx0 + h * cell_w_c
-            line_w = 2 if h in (0, SO_HANG) else 1
-            self.canvas.create_line(x, gy0, x, gy0 + gh_c, fill="#00ffff", width=line_w)
+            is_border = h in (0, SO_HANG)
+            self.canvas.create_line(
+                x, gy0, x, gy0 + gh_c,
+                fill="#ffea00" if is_border else "#00ffff",
+                width=2 if is_border else 1,
+            )
             if h < SO_HANG:
                 self.canvas.create_text(
                     x + cell_w_c / 2, margin_y / 2, text=str(h + 1), fill="#61afef", font=("Segoe UI", 8, "bold")
@@ -1633,18 +1840,52 @@ class SacNuocBotApp:
 
         for c in range(SO_COT + 1):
             y = gy0 + c * cell_h_c
-            line_w = 2 if c in (0, SO_COT) else 1
-            self.canvas.create_line(gx0, y, gx0 + gw_c, y, fill="#00ffff", width=line_w)
+            is_border = c in (0, SO_COT)
+            self.canvas.create_line(
+                gx0, y, gx0 + gw_c, y,
+                fill="#ffea00" if is_border else "#00ffff",
+                width=2 if is_border else 1,
+            )
             if c < SO_COT:
                 self.canvas.create_text(
                     margin_x / 2, y + cell_h_c / 2, text=str(c + 1), fill="#e5c07b", font=("Segoe UI", 8, "bold")
                 )
 
-        # Vẽ chấm tay cầm co giãn màu vàng ở góc dưới-phải Hàng 15 Cột 13
+        # Tay cầm 4 cạnh & góc dưới-phải để dễ nhìn và kéo
+        mid_x = gx0 + gw_c / 2
+        mid_y = gy0 + gh_c / 2
+        for px, py in [(gx0, mid_y), (gx0 + gw_c, mid_y), (mid_x, gy0), (mid_x, gy0 + gh_c)]:
+            self.canvas.create_rectangle(px - 4, py - 4, px + 4, py + 4, fill="#ffea00", outline="#1e222a")
+
         hx, hy = gx0 + gw_c, gy0 + gh_c
-        self.canvas.create_oval(hx - 6, hy - 6, hx + 6, hy + 6, fill="#e5c07b", outline="#da3633", width=2)
+        self.canvas.create_oval(hx - 7, hy - 7, hx + 7, hy + 7, fill="#ffea00", outline="#da3633", width=2)
+
+        # Nếu đang ở chế độ chấm 2 góc, hiển thị hướng dẫn trực quan ngay trên Canvas
+        if self.canvas_tool_var.get() == "two_click" and self.two_click_step in (1, 2):
+            if self.two_click_step == 2 and self.two_click_pt1_client is not None:
+                p1x = margin_x + (self.two_click_pt1_client[0] - (ox - pad)) * scale_x
+                p1y = margin_y + (self.two_click_pt1_client[1] - (oy - pad)) * scale_y
+                self.canvas.create_oval(p1x - 6, p1y - 6, p1x + 6, p1y + 6, fill="#2ea043", outline="#ffffff", width=2)
+                if self.hover_cursor_xy:
+                    mx, my = self.hover_cursor_xy
+                    self.canvas.create_rectangle(p1x, p1y, mx, my, outline="#ffea00", width=2, dash=(4, 4))
+
+            if self.hover_cursor_xy:
+                mx, my = self.hover_cursor_xy
+                self.canvas.create_line(margin_x, my, self.canvas_w, my, fill="#ff5555", dash=(3, 3))
+                self.canvas.create_line(mx, margin_y, mx, self.canvas_h, fill="#ff5555", dash=(3, 3))
+
+            banner_txt = (
+                "BƯỚC 1/2: Click vào GÓC TRÊN-TRÁI ô (Hàng 1, Cột 1)"
+                if self.two_click_step == 1
+                else "BƯỚC 2/2: Click vào GÓC DƯỚI-PHẢI ô (Hàng 15, Cột 13)"
+            )
+            self.canvas.create_rectangle(margin_x + 10, margin_y + 8, margin_x + 430, margin_y + 34, fill="#1e222a", outline="#ffea00", width=2)
+            self.canvas.create_text(margin_x + 220, margin_y + 21, text=banner_txt, fill="#ffea00", font=("Segoe UI", 9, "bold"))
 
         self.last_view_transform = {
+            "margin_x": margin_x,
+            "margin_y": margin_y,
             "scale_x": scale_x,
             "scale_y": scale_y,
             "grid_origin_canvas": (gx0, gy0),
