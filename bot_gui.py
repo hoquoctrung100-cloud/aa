@@ -24,7 +24,6 @@ except Exception:
         pass
 
 # ================= CẤU HÌNH BẢN ĐỒ 15 HÀNG (NGANG) x 13 CỘT (DỌC) =================
-WINDOW_TITLE = "Sặc Nước Online"
 SO_HANG = 15  # Trục ngang X: Hàng 1 -> 15
 SO_COT = 13   # Trục dọc Y: Cột 1 -> 13
 
@@ -82,55 +81,72 @@ def release_all_arrow_keys():
             pass
 
 
+def safe_activate_window(win):
+    """Đưa cửa sổ được chọn lên tiêu điểm (focus) để nhận phím điều khiển."""
+    if win is None:
+        return
+    try:
+        if win.isMinimized:
+            win.restore()
+        active = gw.getActiveWindow()
+        if active is None or getattr(active, "_hWnd", None) != getattr(win, "_hWnd", None):
+            win.activate()
+    except Exception:
+        # pygetwindow đôi khi báo lỗi mã 0 trên Windows dù đã activate thành công
+        pass
+
+
 class SacNuocBotApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Tool Định Vị & Di Chuyển - Sặc Nước Online (15 Hàng × 13 Cột)")
-        self.root.geometry("1120x690")
-        self.root.minsize(1020, 640)
+        self.app_title = "Tool Định Vị & Di Chuyển - Sặc Nước Online (15 Hàng × 13 Cột)"
+        self.root.title(self.app_title)
+        self.root.geometry("1140x715")
+        self.root.minsize(1040, 660)
         self.root.configure(bg="#1e222a")
 
-        # Trạng thái dữ liệu
         self.running = False
         self.worker_thread = None
         self.lock = threading.Lock()
         self.map_grid = [row[:] for row in DEFAULT_MAP_GRID]
+
+        # Quản lý danh sách cửa sổ game & Handle (_hWnd) của cửa sổ đang chọn
+        self.window_map = {}       # label -> hwnd
+        self.selected_hwnd = None  # HWND của cửa sổ game đã chọn
 
         self.player_tpl = None
         self.bot_tpl = None
         self.player_path = ""
         self.bot_path = ""
 
-        # Dữ liệu chia sẻ giữa luồng xử lý và giao diện
         self.shared_state = {
             "game_found": False,
+            "win_title": "",
+            "win_size": (0, 0),
             "player_pos": None,
             "player_conf": 0.0,
             "bot_pos": None,
             "bot_conf": 0.0,
             "path": [],
             "next_dir": None,
-            "status_text": "Sẵn sàng. Hãy chọn ảnh mẫu và nhấn Bắt đầu.",
             "preview_rgb": None,
-            "board_size": (624, 499),
         }
 
-        # Biến điều khiển giao diện
-        self.mode_var = tk.StringVar(value="detect_only")  # detect_only | auto_move
+        self.selected_win_var = tk.StringVar()
+        self.mode_var = tk.StringVar(value="detect_only")
         self.threshold_var = tk.DoubleVar(value=0.62)
         self.player_offset_var = tk.IntVar(value=20)
         self.bot_offset_var = tk.IntVar(value=18)
         self.show_obstacles_var = tk.BooleanVar(value=True)
 
         self._build_ui()
+        self.refresh_window_list(auto_pick=True)
         self._auto_load_default_templates()
 
-        # Phím tắt F5 bắt đầu, F6 dừng khẩn cấp
         self.root.bind("<F5>", lambda e: self.start_bot())
         self.root.bind("<F6>", lambda e: self.stop_bot())
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        # Vòng lặp cập nhật giao diện 20 FPS
         self.root.after(50, self._refresh_ui)
 
     def _build_ui(self):
@@ -148,27 +164,70 @@ class SacNuocBotApp:
         main_container.pack(fill=tk.BOTH, expand=True)
 
         # ================= CỘT TRÁI: BẢNG ĐIỀU KHIỂN =================
-        left_panel = ttk.Frame(main_container, width=390)
+        left_panel = ttk.Frame(main_container, width=410)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 12))
         left_panel.pack_propagate(False)
 
-        # 1. Card Trạng thái Game
+        # 1. Card Chọn Cửa Sổ Game
         card_game = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
         card_game.pack(fill=tk.X, pady=(0, 8))
 
-        ttk.Label(card_game, text="1. KẾT NỐI CỬA SỔ GAME", style="Header.TLabel").pack(anchor="w")
+        ttk.Label(card_game, text="1. CHỌN CỬA SỔ GAME THAO TÁC", style="Header.TLabel").pack(anchor="w")
+
+        win_select_row = ttk.Frame(card_game, style="Card.TFrame")
+        win_select_row.pack(fill=tk.X, pady=(6, 4))
+
+        self.cbo_windows = ttk.Combobox(
+            win_select_row,
+            textvariable=self.selected_win_var,
+            state="readonly",
+            font=("Segoe UI", 9),
+        )
+        self.cbo_windows.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.cbo_windows.bind("<<ComboboxSelected>>", self.on_window_selected)
+
+        tk.Button(
+            win_select_row,
+            text="🔄 Làm mới",
+            command=lambda: self.refresh_window_list(auto_pick=False),
+            bg="#3a3f4b",
+            fg="#61afef",
+            activebackground="#4b5263",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.RIGHT)
+
         self.lbl_game_status = tk.Label(
             card_game,
-            text="● Đang kiểm tra cửa sổ Sặc Nước Online...",
+            text="● Chưa chọn cửa sổ game nào",
             bg="#282c34",
             fg="#e5c07b",
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 9, "bold"),
         )
-        self.lbl_game_status.pack(anchor="w", pady=(4, 6))
+        self.lbl_game_status.pack(anchor="w", pady=(2, 6))
 
-        btn_snap = tk.Button(
-            card_game,
-            text="📷 Chụp ảnh bàn cờ (để cắt mẫu)",
+        win_btn_row = ttk.Frame(card_game, style="Card.TFrame")
+        win_btn_row.pack(fill=tk.X)
+
+        tk.Button(
+            win_btn_row,
+            text="🎯 Focus thử cửa sổ",
+            command=self.test_focus_window,
+            bg="#3a3f4b",
+            fg="#e5c07b",
+            activebackground="#4b5263",
+            relief="flat",
+            font=("Segoe UI", 9),
+            pady=4,
+            cursor="hand2",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+
+        tk.Button(
+            win_btn_row,
+            text="📷 Chụp bàn cờ mẫu",
             command=self.capture_board_sample,
             bg="#3a3f4b",
             fg="#ffffff",
@@ -177,8 +236,7 @@ class SacNuocBotApp:
             font=("Segoe UI", 9),
             pady=4,
             cursor="hand2",
-        )
-        btn_snap.pack(fill=tk.X)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
         # 2. Card Chọn Ảnh Mẫu
         card_tpl = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
@@ -186,12 +244,11 @@ class SacNuocBotApp:
 
         ttk.Label(card_tpl, text="2. ẢNH MẪU NHẬN DIỆN", style="Header.TLabel").pack(anchor="w", pady=(0, 6))
 
-        # Hàng chọn player.png
         row_p = ttk.Frame(card_tpl, style="Card.TFrame")
         row_p.pack(fill=tk.X, pady=3)
         self.lbl_player_thumb = tk.Label(row_p, text="Chưa có", width=6, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
         self.lbl_player_thumb.pack(side=tk.LEFT, padx=(0, 8))
-        btn_p = tk.Button(
+        tk.Button(
             row_p,
             text="Chọn ảnh Nhân vật (player.png)",
             command=lambda: self.select_template("player"),
@@ -201,15 +258,13 @@ class SacNuocBotApp:
             font=("Segoe UI", 9, "bold"),
             pady=6,
             cursor="hand2",
-        )
-        btn_p.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Hàng chọn bot.png
         row_b = ttk.Frame(card_tpl, style="Card.TFrame")
         row_b.pack(fill=tk.X, pady=3)
         self.lbl_bot_thumb = tk.Label(row_b, text="Chưa có", width=6, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
         self.lbl_bot_thumb.pack(side=tk.LEFT, padx=(0, 8))
-        btn_b = tk.Button(
+        tk.Button(
             row_b,
             text="Chọn ảnh Bot (bot.png)",
             command=lambda: self.select_template("bot"),
@@ -219,8 +274,7 @@ class SacNuocBotApp:
             font=("Segoe UI", 9, "bold"),
             pady=6,
             cursor="hand2",
-        )
-        btn_b.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # 3. Card Tọa Độ Thời Gian Thực
         card_pos = ttk.Frame(left_panel, style="Card.TFrame", padding=10)
@@ -265,7 +319,6 @@ class SacNuocBotApp:
             variable=self.show_obstacles_var,
         ).pack(anchor="w", pady=(2, 6))
 
-        # Thanh chỉnh độ khớp & bù chân
         grid_sliders = ttk.Frame(card_cfg, style="Card.TFrame")
         grid_sliders.pack(fill=tk.X)
 
@@ -280,7 +333,7 @@ class SacNuocBotApp:
             bg="#282c34",
             fg="#e6edf3",
             highlightthickness=0,
-            length=190,
+            length=200,
         ).grid(row=0, column=1, sticky="e")
 
         ttk.Label(grid_sliders, text="Bù chân NV (px):").grid(row=1, column=0, sticky="w", pady=2)
@@ -339,7 +392,7 @@ class SacNuocBotApp:
             style="Header.TLabel",
         ).pack(side=tk.LEFT)
 
-        btn_reset_map = tk.Button(
+        tk.Button(
             top_bar,
             text="↺ Khôi phục vật cản gốc",
             command=self.reset_map_grid,
@@ -350,12 +403,10 @@ class SacNuocBotApp:
             padx=8,
             pady=2,
             cursor="hand2",
-        )
-        btn_reset_map.pack(side=tk.RIGHT)
+        ).pack(side=tk.RIGHT)
 
-        # Canvas hiển thị hình ảnh bàn cờ + lưới tọa độ
         self.canvas_w = 660
-        self.canvas_h = 540
+        self.canvas_h = 560
         self.canvas = tk.Canvas(
             right_panel,
             width=self.canvas_w,
@@ -368,10 +419,9 @@ class SacNuocBotApp:
         self.canvas.pack(pady=4)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
 
-        # Thanh trạng thái dưới cùng
         self.lbl_footer = tk.Label(
             right_panel,
-            text="Mẹo: Click trực tiếp vào ô trên bản đồ bên trên để thêm/xóa vật cản nếu thùng bị nổ.",
+            text="Mẹo: Chọn đúng cửa sổ game ở mục 1, sau đó bấm Bắt đầu (F5). Click ô trên lưới để bật/tắt vật cản.",
             bg="#282c34",
             fg="#abb2bf",
             font=("Segoe UI", 9),
@@ -379,6 +429,92 @@ class SacNuocBotApp:
         )
         self.lbl_footer.pack(fill=tk.X, pady=(6, 0))
 
+    # ================= QUẢN LÝ CHỌN CỬA SỔ GAME =================
+    def refresh_window_list(self, auto_pick=False):
+        """Quét toàn bộ cửa sổ đang mở trên Windows để đưa vào danh sách chọn."""
+        all_wins = gw.getAllWindows()
+        new_map = {}
+        labels = []
+        default_label = None
+        keep_label = None
+
+        idx = 1
+        for w in all_wins:
+            title = (w.title or "").strip()
+            if not title or title == self.app_title:
+                continue
+            if w.width < 200 or w.height < 200:
+                continue
+
+            hwnd = getattr(w, "_hWnd", None)
+            label = f"[{idx}] {title} ({w.width}×{w.height})"
+            new_map[label] = hwnd
+            labels.append(label)
+
+            if self.selected_hwnd is not None and hwnd == self.selected_hwnd:
+                keep_label = label
+
+            if default_label is None and ("sặc nước" in title.lower() or "sac nuoc" in title.lower()):
+                default_label = label
+            idx += 1
+
+        self.window_map = new_map
+        self.cbo_windows["values"] = labels
+
+        if keep_label:
+            self.selected_win_var.set(keep_label)
+        elif auto_pick and default_label:
+            self.selected_win_var.set(default_label)
+            self.selected_hwnd = new_map[default_label]
+        elif labels:
+            if self.selected_win_var.get() not in new_map:
+                self.selected_win_var.set(labels[0])
+                self.selected_hwnd = new_map[labels[0]]
+        else:
+            self.selected_win_var.set("")
+            self.selected_hwnd = None
+
+        self._update_selected_window_status()
+
+    def on_window_selected(self, event=None):
+        label = self.selected_win_var.get()
+        self.selected_hwnd = self.window_map.get(label)
+        self._update_selected_window_status()
+
+    def _find_game_window(self):
+        """Tìm đúng cửa sổ theo Handle (_hWnd) mà người dùng đã chọn."""
+        if self.selected_hwnd is None:
+            return None
+        for w in gw.getAllWindows():
+            if getattr(w, "_hWnd", None) == self.selected_hwnd:
+                return w
+        return None
+
+    def _update_selected_window_status(self):
+        win = self._find_game_window()
+        if win:
+            if win.isMinimized:
+                self.lbl_game_status.configure(
+                    text=f"● Đã chọn (đang thu nhỏ): {win.title}", fg="#e5c07b"
+                )
+            else:
+                self.lbl_game_status.configure(
+                    text=f"● Sẵn sàng: {win.title} ({win.width}×{win.height})", fg="#98c379"
+                )
+        else:
+            self.lbl_game_status.configure(
+                text="● Chưa chọn cửa sổ hoặc cửa sổ đã đóng (bấm Làm mới)", fg="#e06c75"
+            )
+
+    def test_focus_window(self):
+        win = self._find_game_window()
+        if not win:
+            messagebox.showwarning("Chưa chọn cửa sổ", "Vui lòng chọn cửa sổ game trong danh sách trước!")
+            return
+        safe_activate_window(win)
+        self.lbl_footer.configure(text=f"Đã đưa cửa sổ '{win.title}' lên phía trước.")
+
+    # ================= XỬ LÝ ẢNH MẪU & BẢN ĐỒ =================
     def _auto_load_default_templates(self):
         app_dir = get_app_dir()
         p_default = os.path.join(app_dir, "player.png")
@@ -405,7 +541,6 @@ class SacNuocBotApp:
             messagebox.showerror("Lỗi đọc ảnh", f"Không thể mở file ảnh:\n{path}")
             return
 
-        # Tạo ảnh thu nhỏ hiển thị lên nút
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
         pil_img.thumbnail((42, 42))
@@ -429,7 +564,6 @@ class SacNuocBotApp:
         self.lbl_footer.configure(text="Đã khôi phục ma trận vật cản ban đầu.")
 
     def on_canvas_click(self, event):
-        """Cho phép người dùng click vào ô trên lưới để bật/tắt vật cản (0 <-> 1)."""
         margin_x, margin_y = 26, 22
         grid_w = self.canvas_w - margin_x - 10
         grid_h = self.canvas_h - margin_y - 10
@@ -448,12 +582,6 @@ class SacNuocBotApp:
 
         self.lbl_footer.configure(text=f"Đã đổi ô [Hàng {hang}, Cột {cot}] thành: {state}")
 
-    def _find_game_window(self):
-        windows = gw.getWindowsWithTitle(WINDOW_TITLE)
-        if not windows:
-            return None
-        return windows[0]
-
     def _get_board_region(self, win):
         board_x = int(win.left + win.width * BOARD_X_RATIO)
         board_y = int(win.top + win.height * BOARD_Y_RATIO)
@@ -464,8 +592,10 @@ class SacNuocBotApp:
     def capture_board_sample(self):
         win = self._find_game_window()
         if not win:
-            messagebox.showwarning("Chưa mở game", f"Không tìm thấy cửa sổ '{WINDOW_TITLE}'.")
+            messagebox.showwarning("Chưa chọn cửa sổ", "Hãy chọn cửa sổ game ở mục 1 trước khi chụp bàn cờ!")
             return
+        safe_activate_window(win)
+        time.sleep(0.15)
         region = self._get_board_region(win)
         with mss.mss() as sct:
             frame = np.array(sct.grab(region))[:, :, :3]
@@ -473,11 +603,16 @@ class SacNuocBotApp:
         cv2.imencode(".png", frame)[1].tofile(save_path)
         messagebox.showinfo(
             "Đã chụp bàn cờ",
-            f"Đã lưu ảnh bàn cờ tại:\n{save_path}\n\nBạn có thể mở file này bằng Paint/Snipping Tool để cắt nhân vật thành player.png và bot thành bot.png.",
+            f"Đã chụp cửa sổ '{win.title}' và lưu tại:\n{save_path}\n\nBạn có thể mở file này bằng Paint/Snipping Tool để cắt nhân vật thành player.png và bot thành bot.png.",
         )
 
+    # ================= ĐIỀU KHIỂN LUỒNG CHẠY & DI CHUYỂN =================
     def start_bot(self):
         if self.running:
+            return
+        win = self._find_game_window()
+        if not win:
+            messagebox.showwarning("Chưa chọn cửa sổ game", "Vui lòng chọn cửa sổ game ở mục 1 trước khi bắt đầu!")
             return
         if self.player_tpl is None or self.bot_tpl is None:
             messagebox.showwarning(
@@ -486,20 +621,13 @@ class SacNuocBotApp:
             )
             return
 
-        win = self._find_game_window()
-        if not win:
-            messagebox.showwarning("Chưa mở game", f"Không tìm thấy cửa sổ '{WINDOW_TITLE}'. Hãy mở game trước!")
-            return
-
         if self.mode_var.get() == "auto_move":
-            try:
-                win.activate()
-            except Exception:
-                pass
+            safe_activate_window(win)
 
         self.running = True
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_stop.configure(state=tk.NORMAL)
+        self.cbo_windows.configure(state=tk.DISABLED)
 
         self.worker_thread = threading.Thread(target=self._bot_loop, daemon=True)
         self.worker_thread.start()
@@ -509,6 +637,7 @@ class SacNuocBotApp:
         release_all_arrow_keys()
         self.btn_start.configure(state=tk.NORMAL)
         self.btn_stop.configure(state=tk.DISABLED)
+        self.cbo_windows.configure(state="readonly")
         self.lbl_footer.configure(text="Đã dừng hoạt động và nhả toàn bộ phím điều khiển.")
 
     def _find_entity(self, board_img, template, foot_offset_y, tile_w, tile_h, threshold):
@@ -567,6 +696,9 @@ class SacNuocBotApp:
         win = self._find_game_window()
         if not win:
             return
+        # Đảm bảo cửa sổ game đang được focus trước khi gửi phím
+        safe_activate_window(win)
+
         region = self._get_board_region(win)
         tile_w = region["width"] / SO_HANG
         tile_h = region["height"] / SO_COT
@@ -612,7 +744,12 @@ class SacNuocBotApp:
                 if not win:
                     with self.lock:
                         self.shared_state["game_found"] = False
-                        self.shared_state["status_text"] = "Mất kết nối cửa sổ game!"
+                    time.sleep(0.2)
+                    continue
+
+                if win.isMinimized or win.width < 100 or win.height < 100:
+                    with self.lock:
+                        self.shared_state["game_found"] = False
                     time.sleep(0.2)
                     continue
 
@@ -635,7 +772,6 @@ class SacNuocBotApp:
                 path = self._bfs_path(grid_copy, p_pos, b_pos) if (p_pos and b_pos) else []
                 next_key = self._get_dir_key(path[0], path[1]) if len(path) > 1 else None
 
-                # Vẽ overlay lên ảnh xem trước
                 vis = frame.copy()
                 if self.show_obstacles_var.get():
                     for c in range(1, SO_COT + 1):
@@ -664,6 +800,8 @@ class SacNuocBotApp:
 
                 with self.lock:
                     self.shared_state["game_found"] = True
+                    self.shared_state["win_title"] = win.title
+                    self.shared_state["win_size"] = (win.width, win.height)
                     self.shared_state["player_pos"] = p_pos
                     self.shared_state["player_conf"] = p_conf
                     self.shared_state["bot_pos"] = b_pos
@@ -672,7 +810,6 @@ class SacNuocBotApp:
                     self.shared_state["next_dir"] = next_key
                     self.shared_state["preview_rgb"] = rgb_vis
 
-                # Thực thi di chuyển nếu người dùng chọn chế độ Tự động di chuyển
                 if self.mode_var.get() == "auto_move" and len(path) > 1 and self.running:
                     self._move_one_cell(sct, path[1])
                 else:
@@ -681,21 +818,21 @@ class SacNuocBotApp:
         release_all_arrow_keys()
 
     def _refresh_ui(self):
-        # Kiểm tra cửa sổ game kể cả khi chưa bấm Bắt đầu
         if not self.running:
-            win = self._find_game_window()
-            if win:
-                self.lbl_game_status.configure(text=f"● Đã kết nối: {win.title} ({win.width}×{win.height})", fg="#98c379")
-            else:
-                self.lbl_game_status.configure(text="● Chưa tìm thấy cửa sổ Sặc Nước Online", fg="#e06c75")
+            self._update_selected_window_status()
         else:
             with self.lock:
                 st = dict(self.shared_state)
 
             if st["game_found"]:
-                self.lbl_game_status.configure(text="● Đang chạy quét thời gian thực...", fg="#61afef")
+                w, h = st["win_size"]
+                self.lbl_game_status.configure(
+                    text=f"● Đang thao tác trên: {st['win_title']} ({w}×{h})", fg="#61afef"
+                )
             else:
-                self.lbl_game_status.configure(text="● Mất kết nối cửa sổ game!", fg="#e06c75")
+                self.lbl_game_status.configure(
+                    text="● Cửa sổ game đang bị thu nhỏ hoặc đã đóng!", fg="#e06c75"
+                )
 
             p_pos = st["player_pos"]
             b_pos = st["bot_pos"]
@@ -724,7 +861,6 @@ class SacNuocBotApp:
             else:
                 self.lbl_path_info.configure(text="Lộ trình: Đang chờ nhận diện đủ cả 2...")
 
-            # Vẽ hình lên Canvas kèm thước đo Hàng 1..15 và Cột 1..13
             if st["preview_rgb"] is not None:
                 self._draw_canvas_with_rulers(st["preview_rgb"])
 
@@ -745,7 +881,6 @@ class SacNuocBotApp:
         tile_w = grid_w / SO_HANG
         tile_h = grid_h / SO_COT
 
-        # Vẽ lưới 15 Hàng x 13 Cột & đánh số thước đo
         for h in range(SO_HANG + 1):
             x = margin_x + h * tile_w
             self.canvas.create_line(x, margin_y, x, margin_y + grid_h, fill="#00ffff", width=1)
