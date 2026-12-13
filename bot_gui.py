@@ -16,11 +16,11 @@ from PIL import Image, ImageTk
 import pydirectinput
 import pygetwindow as gw
 
-# Tắt delay mặc định 0.1s của pydirectinput để nhả/nhấn phím chính xác từng mili-giây
+# Tắt delay mặc định 0.1s của pydirectinput để nhấn/nhả phím chuẩn xác từng mili-giây
 pydirectinput.FAILSAFE = False
 pydirectinput.PAUSE = 0.0
 
-# Bật DPI Awareness trên Windows để tọa độ pixel khớp 100% ở mọi mức Scale (100%/125%/150%)
+# Bật DPI Awareness trên Windows để tọa độ pixel khớp 100% ở mọi mức Scale
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -38,9 +38,7 @@ DEFAULT_ORIGIN_Y = 89.0
 DEFAULT_CELL_W = 51.0
 DEFAULT_CELL_H = 48.0
 
-# Lề hiển thị thêm xung quanh bàn cờ trên khung xem trước
 PREVIEW_PAD_PX = 36
-
 PW_RENDERFULLCONTENT = 0x00000002
 
 DIRECTION_LABELS = {
@@ -236,7 +234,6 @@ def safe_crop_with_pad(img, x, y, w, h):
 
 
 def ensure_window_focused(win):
-    """Chỉ focus cửa sổ game khi thực sự chưa ở foreground, tránh spam Alt key."""
     if win is None:
         return
     try:
@@ -258,8 +255,8 @@ class SacNuocBotApp:
         self.root = root
         self.app_title = "Tool Định Vị & Tránh Vật Cản - Sặc Nước Online (15×13)"
         self.root.title(self.app_title)
-        self.root.geometry("1260x830")
-        self.root.minsize(1150, 770)
+        self.root.geometry("1260x850")
+        self.root.minsize(1150, 790)
         self.root.configure(bg="#1e222a")
 
         self.running = False
@@ -273,9 +270,14 @@ class SacNuocBotApp:
         self.last_action_time = 0.0
         self.action_count = 0
 
-        # Bộ nhớ vị trí gần nhất để không bị ngắt quãng khi nhân vật đang bước đi
-        self.last_valid_player = None  # (pos, foot_px, timestamp)
-        self.last_valid_bot = None     # (pos, foot_px, timestamp)
+        # Trạng thái phát hiện hiệu ứng "BẮT ĐẦU !!" trước khi di chuyển
+        self.start_banner_tpl = None
+        self.start_banner_seen = False
+        self.match_move_unlocked = False
+        self.banner_unlock_at = 0.0
+
+        self.last_valid_player = None
+        self.last_valid_bot = None
 
         self.window_map = {}
         self.selected_hwnd = None
@@ -289,7 +291,6 @@ class SacNuocBotApp:
         self.frozen_client_bgr = None
         self.last_view_transform = None
 
-        # Trạng thái tương tác chuột trên Canvas
         self.drag_mode = None
         self.drag_start_px = (0, 0)
         self.drag_init_vals = (0.0, 0.0, 0.0, 0.0)
@@ -307,6 +308,8 @@ class SacNuocBotApp:
             "player_conf": 0.0,
             "bot_pos": None,
             "bot_conf": 0.0,
+            "banner_conf": 0.0,
+            "match_state_txt": "Chờ bắt đầu",
             "path": [],
             "next_dir": None,
             "move_status": "Sẵn sàng",
@@ -319,11 +322,20 @@ class SacNuocBotApp:
         self.canvas_tool_var = tk.StringVar(value="obstacle")
         self.pierce_window_var = tk.BooleanVar(value=True)
         self.freeze_bg_var = tk.BooleanVar(value=False)
+
+        # Cài đặt chờ chữ "BẮT ĐẦU !!" trước khi di chuyển
+        self.wait_start_banner_var = tk.BooleanVar(value=True)
+        self.banner_delay_sec_var = tk.DoubleVar(value=0.35)
+
         self.threshold_var = tk.DoubleVar(value=0.55)
         self.player_offset_var = tk.IntVar(value=20)
         self.bot_offset_var = tk.IntVar(value=18)
         self.show_obstacles_var = tk.BooleanVar(value=True)
         self.center_align_var = tk.BooleanVar(value=True)
+
+        # Nhịp bước từng ô để nhân vật đi chuẩn từng ô vuông, không lố đà
+        self.step_mode_var = tk.StringVar(value="cell_by_cell")
+        self.step_pulse_ms_var = tk.IntVar(value=155)
 
         self.origin_x_var = tk.DoubleVar(value=DEFAULT_ORIGIN_X)
         self.origin_y_var = tk.DoubleVar(value=DEFAULT_ORIGIN_Y)
@@ -374,6 +386,10 @@ class SacNuocBotApp:
             self.bot_offset_var.set(int(data.get("bot_offset", 18)))
             self.threshold_var.set(float(data.get("threshold", 0.55)))
             self.center_align_var.set(bool(data.get("center_align", True)))
+            self.wait_start_banner_var.set(bool(data.get("wait_start_banner", True)))
+            self.banner_delay_sec_var.set(float(data.get("banner_delay_sec", 0.35)))
+            self.step_mode_var.set(str(data.get("step_mode", "cell_by_cell")))
+            self.step_pulse_ms_var.set(int(data.get("step_pulse_ms", 155)))
 
             saved_grid = data.get("map_grid")
             if (
@@ -399,6 +415,10 @@ class SacNuocBotApp:
             "bot_offset": int(self.bot_offset_var.get()),
             "threshold": round(float(self.threshold_var.get()), 2),
             "center_align": bool(self.center_align_var.get()),
+            "wait_start_banner": bool(self.wait_start_banner_var.get()),
+            "banner_delay_sec": round(float(self.banner_delay_sec_var.get()), 2),
+            "step_mode": str(self.step_mode_var.get()),
+            "step_pulse_ms": int(self.step_pulse_ms_var.get()),
             "map_grid": grid_snapshot,
         }
         try:
@@ -484,7 +504,7 @@ class SacNuocBotApp:
         style.configure("Card.TFrame", background="#282c34", relief="flat")
         style.configure("TLabel", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 9))
         style.configure("Header.TLabel", background="#282c34", foreground="#61afef", font=("Segoe UI", 10, "bold"))
-        style.configure("BigVal.TLabel", background="#282c34", foreground="#98c379", font=("Segoe UI", 11, "bold"))
+        style.configure("BigVal.TLabel", background="#282c34", foreground="#98c379", font=("Segoe UI", 10, "bold"))
         style.configure("TRadiobutton", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 9))
         style.configure("TCheckbutton", background="#282c34", foreground="#e6edf3", font=("Segoe UI", 9))
 
@@ -492,18 +512,18 @@ class SacNuocBotApp:
         main_container.pack(fill=tk.BOTH, expand=True)
 
         # ================= CỘT TRÁI: BẢNG ĐIỀU KHIỂN =================
-        left_panel = ttk.Frame(main_container, width=465)
+        left_panel = ttk.Frame(main_container, width=475)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         left_panel.pack_propagate(False)
 
         # 1. Card Chọn Cửa Sổ Game
-        card_game = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
-        card_game.pack(fill=tk.X, pady=(0, 5))
+        card_game = ttk.Frame(left_panel, style="Card.TFrame", padding=7)
+        card_game.pack(fill=tk.X, pady=(0, 4))
 
         ttk.Label(card_game, text="1. CHỌN CỬA SỔ GAME THAO TÁC", style="Header.TLabel").pack(anchor="w")
 
         win_select_row = ttk.Frame(card_game, style="Card.TFrame")
-        win_select_row.pack(fill=tk.X, pady=(3, 2))
+        win_select_row.pack(fill=tk.X, pady=(2, 2))
 
         self.cbo_windows = ttk.Combobox(
             win_select_row,
@@ -523,7 +543,7 @@ class SacNuocBotApp:
             relief="flat",
             font=("Segoe UI", 9, "bold"),
             padx=7,
-            pady=2,
+            pady=1,
             cursor="hand2",
         ).pack(side=tk.RIGHT)
 
@@ -537,7 +557,7 @@ class SacNuocBotApp:
         self.lbl_game_status.pack(anchor="w", pady=(1, 2))
 
         chk_pierce_row = ttk.Frame(card_game, style="Card.TFrame")
-        chk_pierce_row.pack(fill=tk.X, pady=(0, 3))
+        chk_pierce_row.pack(fill=tk.X, pady=(0, 2))
         ttk.Checkbutton(
             chk_pierce_row,
             text="Chụp xuyên cửa sổ (PrintWindow)",
@@ -561,7 +581,7 @@ class SacNuocBotApp:
             fg="#98c379",
             relief="flat",
             font=("Segoe UI", 8, "bold"),
-            pady=3,
+            pady=2,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
@@ -573,16 +593,16 @@ class SacNuocBotApp:
             fg="#ffffff",
             relief="flat",
             font=("Segoe UI", 8),
-            pady=3,
+            pady=2,
             cursor="hand2",
         ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
         # 2. Card Căn Chỉnh Kích Thước Ô & Lưu Lưới + Vật Cản
-        card_grid = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
-        card_grid.pack(fill=tk.X, pady=(0, 5))
+        card_grid = ttk.Frame(left_panel, style="Card.TFrame", padding=7)
+        card_grid.pack(fill=tk.X, pady=(0, 4))
 
         grid_head = ttk.Frame(card_grid, style="Card.TFrame")
-        grid_head.pack(fill=tk.X, pady=(0, 3))
+        grid_head.pack(fill=tk.X, pady=(0, 2))
         ttk.Label(grid_head, text="2. KÍCH THƯỚC Ô & BẢN ĐỒ VẬT CẢN", style="Header.TLabel").pack(side=tk.LEFT)
 
         tk.Button(
@@ -612,7 +632,7 @@ class SacNuocBotApp:
         ).pack(side=tk.RIGHT)
 
         origin_row = ttk.Frame(card_grid, style="Card.TFrame")
-        origin_row.pack(fill=tk.X, pady=2)
+        origin_row.pack(fill=tk.X, pady=1)
 
         ttk.Label(origin_row, text="Gốc X:").pack(side=tk.LEFT)
         tk.Button(origin_row, text="-", command=lambda: self.nudge_grid(dx=-0.5), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(3, 1))
@@ -633,7 +653,7 @@ class SacNuocBotApp:
         tk.Button(origin_row, text="+", command=lambda: self.nudge_grid(dy=0.5), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(1, 0))
 
         cell_row = ttk.Frame(card_grid, style="Card.TFrame")
-        cell_row.pack(fill=tk.X, pady=2)
+        cell_row.pack(fill=tk.X, pady=1)
 
         ttk.Label(cell_row, text="Rộng:").pack(side=tk.LEFT)
         tk.Button(cell_row, text="-", command=lambda: self.nudge_grid(dw=-0.1), bg="#3a3f4b", fg="#fff", relief="flat", width=2).pack(side=tk.LEFT, padx=(5, 1))
@@ -656,17 +676,17 @@ class SacNuocBotApp:
         self.lbl_obstacle_count = ttk.Label(cell_row, text="Vật cản: 0 ô")
         self.lbl_obstacle_count.pack(side=tk.RIGHT)
 
-        # 3. Card Chọn Ảnh Mẫu & Tọa Độ
-        card_tpl = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
-        card_tpl.pack(fill=tk.X, pady=(0, 5))
+        # 3. Card Ảnh Mẫu & Nhận Diện Hiệu Ứng "BẮT ĐẦU !!"
+        card_tpl = ttk.Frame(left_panel, style="Card.TFrame", padding=7)
+        card_tpl.pack(fill=tk.X, pady=(0, 4))
 
-        ttk.Label(card_tpl, text="3. ẢNH MẪU & TỌA ĐỘ HIỆN TẠI", style="Header.TLabel").pack(anchor="w", pady=(0, 3))
+        ttk.Label(card_tpl, text="3. ẢNH MẪU & TỌA ĐỘ HIỆN TẠI", style="Header.TLabel").pack(anchor="w", pady=(0, 2))
 
         tpl_row = ttk.Frame(card_tpl, style="Card.TFrame")
-        tpl_row.pack(fill=tk.X, pady=(0, 4))
+        tpl_row.pack(fill=tk.X, pady=(0, 3))
 
         self.lbl_player_thumb = tk.Label(tpl_row, text="NV", width=4, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
-        self.lbl_player_thumb.pack(side=tk.LEFT, padx=(0, 4))
+        self.lbl_player_thumb.pack(side=tk.LEFT, padx=(0, 3))
         tk.Button(
             tpl_row,
             text="Ảnh NV (player.png)",
@@ -674,13 +694,13 @@ class SacNuocBotApp:
             bg="#3a3f4b",
             fg="#98c379",
             relief="flat",
-            font=("Segoe UI", 9, "bold"),
-            pady=4,
+            font=("Segoe UI", 8, "bold"),
+            pady=3,
             cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
         self.lbl_bot_thumb = tk.Label(tpl_row, text="BOT", width=4, height=2, bg="#1e222a", fg="#abb2bf", font=("Segoe UI", 8))
-        self.lbl_bot_thumb.pack(side=tk.LEFT, padx=(0, 4))
+        self.lbl_bot_thumb.pack(side=tk.LEFT, padx=(0, 3))
         tk.Button(
             tpl_row,
             text="Ảnh Bot (bot.png)",
@@ -688,10 +708,42 @@ class SacNuocBotApp:
             bg="#3a3f4b",
             fg="#e06c75",
             relief="flat",
-            font=("Segoe UI", 9, "bold"),
-            pady=4,
+            font=("Segoe UI", 8, "bold"),
+            pady=3,
             cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+
+        tk.Button(
+            tpl_row,
+            text="Mẫu Bắt Đầu",
+            command=lambda: self.select_template("banner"),
+            bg="#3a3f4b",
+            fg="#e5c07b",
+            relief="flat",
+            font=("Segoe UI", 8, "bold"),
+            pady=3,
+            cursor="hand2",
+        ).pack(side=tk.LEFT)
+
+        banner_row = ttk.Frame(card_tpl, style="Card.TFrame")
+        banner_row.pack(fill=tk.X, pady=(0, 2))
+
+        ttk.Checkbutton(
+            banner_row,
+            text="Chờ chữ 'BẮT ĐẦU !!' biến mất mới đi",
+            variable=self.wait_start_banner_var,
+        ).pack(side=tk.LEFT)
+
+        ttk.Label(banner_row, text="Trễ(s):").pack(side=tk.LEFT, padx=(6, 2))
+        tk.Spinbox(
+            banner_row, from_=0.0, to=2.0, increment=0.05, format="%.2f",
+            textvariable=self.banner_delay_sec_var, width=4, bg="#1e222a", fg="#e5c07b"
+        ).pack(side=tk.LEFT)
+
+        self.lbl_banner_state = tk.Label(
+            banner_row, text="● Sẵn sàng", bg="#282c34", fg="#98c379", font=("Segoe UI", 8, "bold")
+        )
+        self.lbl_banner_state.pack(side=tk.RIGHT)
 
         pos_row = ttk.Frame(card_tpl, style="Card.TFrame")
         pos_row.pack(fill=tk.X)
@@ -700,16 +752,16 @@ class SacNuocBotApp:
         self.lbl_player_pos.pack(side=tk.LEFT)
 
         self.lbl_bot_pos = tk.Label(
-            pos_row, text="Bot: Hàng -- | Cột --", bg="#282c34", fg="#e06c75", font=("Segoe UI", 11, "bold")
+            pos_row, text="Bot: Hàng -- | Cột --", bg="#282c34", fg="#e06c75", font=("Segoe UI", 10, "bold")
         )
         self.lbl_bot_pos.pack(side=tk.RIGHT)
 
         self.lbl_path_info = ttk.Label(card_tpl, text="Lộ trình: Chưa xác định")
-        self.lbl_path_info.pack(anchor="w", pady=(2, 0))
+        self.lbl_path_info.pack(anchor="w", pady=(1, 0))
 
         # 4. Card Cài Đặt Thao Tác Phím Khi Tới Bot
-        card_act = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
-        card_act.pack(fill=tk.X, pady=(0, 5))
+        card_act = ttk.Frame(left_panel, style="Card.TFrame", padding=7)
+        card_act.pack(fill=tk.X, pady=(0, 4))
 
         act_head = ttk.Frame(card_act, style="Card.TFrame")
         act_head.pack(fill=tk.X)
@@ -717,7 +769,7 @@ class SacNuocBotApp:
         ttk.Checkbutton(act_head, text="Kích hoạt", variable=self.action_enabled_var).pack(side=tk.RIGHT)
 
         trig_row = ttk.Frame(card_act, style="Card.TFrame")
-        trig_row.pack(fill=tk.X, pady=(3, 2))
+        trig_row.pack(fill=tk.X, pady=(2, 1))
         ttk.Label(trig_row, text="Khi:").pack(side=tk.LEFT, padx=(0, 6))
         ttk.Radiobutton(
             trig_row, text="Trùng ô Bot (0 ô)", variable=self.trigger_dist_var, value="exact"
@@ -727,7 +779,7 @@ class SacNuocBotApp:
         ).pack(side=tk.LEFT)
 
         key_row = ttk.Frame(card_act, style="Card.TFrame")
-        key_row.pack(fill=tk.X, pady=2)
+        key_row.pack(fill=tk.X, pady=1)
         ttk.Label(key_row, text="Phím:").pack(side=tk.LEFT, padx=(0, 4))
 
         self.ent_keys = tk.Entry(
@@ -739,7 +791,7 @@ class SacNuocBotApp:
             font=("Consolas", 10, "bold"),
             relief="flat",
         )
-        self.ent_keys.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=2, padx=(0, 5))
+        self.ent_keys.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=1, padx=(0, 5))
 
         self.btn_record_key = tk.Button(
             key_row,
@@ -750,7 +802,7 @@ class SacNuocBotApp:
             relief="flat",
             font=("Segoe UI", 8, "bold"),
             padx=6,
-            pady=2,
+            pady=1,
             cursor="hand2",
         )
         self.btn_record_key.pack(side=tk.LEFT, padx=(0, 4))
@@ -764,12 +816,12 @@ class SacNuocBotApp:
             relief="flat",
             font=("Segoe UI", 8, "bold"),
             padx=6,
-            pady=2,
+            pady=1,
             cursor="hand2",
         ).pack(side=tk.LEFT)
 
         quick_row = ttk.Frame(card_act, style="Card.TFrame")
-        quick_row.pack(fill=tk.X, pady=(2, 3))
+        quick_row.pack(fill=tk.X, pady=(1, 2))
         ttk.Label(quick_row, text="Thêm nhanh:").pack(side=tk.LEFT, padx=(0, 4))
         for label_btn, key_val in [
             ("Space", "space"),
@@ -806,7 +858,7 @@ class SacNuocBotApp:
         ).pack(side=tk.RIGHT)
 
         timing_row = ttk.Frame(card_act, style="Card.TFrame")
-        timing_row.pack(fill=tk.X, pady=(1, 2))
+        timing_row.pack(fill=tk.X, pady=(1, 1))
 
         ttk.Label(timing_row, text="Giữ(ms):").pack(side=tk.LEFT)
         tk.Spinbox(
@@ -841,12 +893,12 @@ class SacNuocBotApp:
         )
         self.lbl_action_status.pack(anchor="w")
 
-        # 5. Card Chế Độ Di Chuyển Chống Dính Vật Cản
-        card_cfg = ttk.Frame(left_panel, style="Card.TFrame", padding=8)
-        card_cfg.pack(fill=tk.X, pady=(0, 5))
+        # 5. Card Chế Độ Di Chuyển Chuẩn Xác Từng Ô
+        card_cfg = ttk.Frame(left_panel, style="Card.TFrame", padding=7)
+        card_cfg.pack(fill=tk.X, pady=(0, 4))
 
         mode_row = ttk.Frame(card_cfg, style="Card.TFrame")
-        mode_row.pack(fill=tk.X, pady=(0, 3))
+        mode_row.pack(fill=tk.X, pady=(0, 2))
         ttk.Radiobutton(
             mode_row, text="Tự di chuyển & bấm phím", variable=self.mode_var, value="auto_move"
         ).pack(side=tk.LEFT, padx=(0, 8))
@@ -856,6 +908,22 @@ class SacNuocBotApp:
         ttk.Checkbutton(
             mode_row, text="Căn tâm tránh kẹt góc", variable=self.center_align_var
         ).pack(side=tk.RIGHT)
+
+        step_row = ttk.Frame(card_cfg, style="Card.TFrame")
+        step_row.pack(fill=tk.X, pady=(0, 2))
+        ttk.Label(step_row, text="Kiểu bước:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Radiobutton(
+            step_row, text="Chuẩn từng ô (Không lố đà)", variable=self.step_mode_var, value="cell_by_cell"
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Radiobutton(
+            step_row, text="Chạy thẳng", variable=self.step_mode_var, value="continuous"
+        ).pack(side=tk.LEFT, padx=(0, 6))
+
+        ttk.Label(step_row, text="Nhịp(ms):").pack(side=tk.LEFT)
+        tk.Spinbox(
+            step_row, from_=60, to=450, increment=10, textvariable=self.step_pulse_ms_var,
+            width=4, bg="#1e222a", fg="#61afef"
+        ).pack(side=tk.LEFT, padx=(2, 0))
 
         tune_row = ttk.Frame(card_cfg, style="Card.TFrame")
         tune_row.pack(fill=tk.X)
@@ -891,7 +959,7 @@ class SacNuocBotApp:
             activebackground="#3fb950",
             font=("Segoe UI", 11, "bold"),
             relief="flat",
-            pady=8,
+            pady=7,
             cursor="hand2",
         )
         self.btn_start.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
@@ -905,7 +973,7 @@ class SacNuocBotApp:
             activebackground="#f85149",
             font=("Segoe UI", 11, "bold"),
             relief="flat",
-            pady=8,
+            pady=7,
             state=tk.DISABLED,
             cursor="hand2",
         )
@@ -965,7 +1033,7 @@ class SacNuocBotApp:
         ).pack(side=tk.RIGHT)
 
         self.canvas_w = 720
-        self.canvas_h = 650
+        self.canvas_h = 665
         self.canvas = tk.Canvas(
             right_panel,
             width=self.canvas_w,
@@ -989,7 +1057,7 @@ class SacNuocBotApp:
 
         self.lbl_footer = tk.Label(
             right_panel,
-            text="Mẹo: Chọn '🧱 Đánh dấu vật cản' rồi bấm hoặc giữ chuột trái kéo qua các ô thùng/đá để tô đỏ (chuột phải để xóa).",
+            text="Mẹo: Tool tự chờ chữ 'BẮT ĐẦU !!' biến mất rồi mới đi từng ô chuẩn xác để không bị lố đà.",
             bg="#282c34",
             fg="#e5c07b",
             font=("Segoe UI", 9, "bold"),
@@ -1317,7 +1385,6 @@ class SacNuocBotApp:
             self.held_keys.discard(key)
 
     def _set_move_direction(self, new_dir):
-        """Giữ liên tục phím hướng nếu đi thẳng, chỉ đổi phím khi đổi hướng hoặc dừng."""
         if self.active_move_key == new_dir:
             if new_dir and new_dir not in self.held_keys:
                 self._press_key_safely(new_dir)
@@ -1487,16 +1554,23 @@ class SacNuocBotApp:
         app_dir = get_app_dir()
         p_default = os.path.join(app_dir, "player.png")
         b_default = os.path.join(app_dir, "bot.png")
+        s_default = os.path.join(app_dir, "bat_dau.png")
 
         if os.path.exists(p_default):
             self._load_template_file("player", p_default)
         if os.path.exists(b_default):
             self._load_template_file("bot", b_default)
+        if os.path.exists(s_default):
+            self._load_template_file("banner", s_default)
 
     def select_template(self, kind):
-        title = "Chọn ảnh mẫu Nhân vật (player.png)" if kind == "player" else "Chọn ảnh mẫu Bot (bot.png)"
+        titles = {
+            "player": "Chọn ảnh mẫu Nhân vật (player.png)",
+            "bot": "Chọn ảnh mẫu Bot (bot.png)",
+            "banner": "Chọn ảnh mẫu chữ BẮT ĐẦU !! (bat_dau.png - tùy chọn)",
+        }
         path = filedialog.askopenfilename(
-            title=title,
+            title=titles.get(kind, "Chọn ảnh mẫu"),
             initialdir=get_app_dir(),
             filetypes=[("Ảnh PNG/JPG", "*.png;*.jpg;*.jpeg;*.bmp"), ("Tất cả file", "*.*")],
         )
@@ -1507,6 +1581,12 @@ class SacNuocBotApp:
         img = load_image_unicode(path)
         if img is None:
             messagebox.showerror("Lỗi đọc ảnh", f"Không thể mở file ảnh:\n{path}")
+            return
+
+        if kind == "banner":
+            with self.lock:
+                self.start_banner_tpl = img
+            self.lbl_footer.configure(text=f"✔ Đã nạp mẫu banner BẮT ĐẦU: {os.path.basename(path)}", fg="#98c379")
             return
 
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -1546,6 +1626,37 @@ class SacNuocBotApp:
             "Đã chụp bàn cờ",
             f"Đã lưu bàn cờ tại:\n{save_path}\n\nBạn có thể mở file này để cắt nhân vật thành player.png và bot thành bot.png.",
         )
+
+    # ================= PHÁT HIỆN CHỮ "BẮT ĐẦU !!" TRÊN BÀN CỜ =================
+    def _detect_start_banner(self, board_img):
+        """
+        Phát hiện chữ 'BẮT ĐẦU !!' màu vàng viền nâu đậm ở giữa bàn cờ:
+        1. Nếu có file bat_dau.png thì so khớp mẫu trực tiếp.
+        2. Tự động nhận diện dải chữ vàng-cam đặc trưng của banner 'BẮT ĐẦU !!' ở vùng giữa bản đồ.
+        """
+        bh, bw = board_img.shape[:2]
+        if self.start_banner_tpl is not None:
+            th, tw = self.start_banner_tpl.shape[:2]
+            if th < bh and tw < bw:
+                res = cv2.matchTemplate(board_img, self.start_banner_tpl, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, _ = cv2.minMaxLoc(res)
+                return (max_val >= 0.62), float(max_val)
+
+        # Vùng giữa bàn cờ (Hàng 4..12, Cột 4..10) nơi chữ "BẮT ĐẦU !!" luôn xuất hiện
+        y1, y2 = int(bh * 0.28), int(bh * 0.72)
+        x1, x2 = int(bw * 0.18), int(bw * 0.82)
+        roi = board_img[y1:y2, x1:x2]
+        if roi.size == 0:
+            return False, 0.0
+
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        # Chữ "BẮT ĐẦU !!" có màu vàng rực (H: 18..34, S >= 165, V >= 210)
+        yellow_mask = cv2.inRange(hsv, np.array([18, 165, 210]), np.array([34, 255, 255]))
+        yellow_ratio = float(np.count_nonzero(yellow_mask)) / float(yellow_mask.size)
+
+        # Trên bàn cờ bình thường chữ vàng chiếm < 2%; khi có banner "BẮT ĐẦU !!" chiếm ~ 6% - 18%
+        is_present = yellow_ratio >= 0.045
+        return is_present, round(min(1.0, yellow_ratio / 0.10), 2)
 
     # ================= TÌM ĐƯỜNG THÔNG MINH TRÁNH VẬT CẢN & ÍT GÓC CUA =================
     def _find_safe_path(self, grid, start, goal):
@@ -1589,14 +1700,8 @@ class SacNuocBotApp:
                             heapq.heappush(pq, (new_cost, step_idx, nh, nc, d_name, path + [(nh, nc)]))
         return []
 
-    # ================= NHẬN DIỆN VỊ TRÍ BỀN VỮNG QUA NHIỀU LOẠI NỀN =================
+    # ================= NHẬN DIỆN VỊ TRÍ BỀN VỮNG =================
     def _find_entity(self, board_img, template, foot_offset_y, tile_w, tile_h, threshold, last_valid=None):
-        """
-        Kết hợp:
-        1. Khớp toàn bộ ảnh mẫu (full template)
-        2. Khớp vùng lõi trung tâm 68% của ảnh mẫu (core template) để loại bỏ phần nền gạch xung quanh nhân vật
-        3. Tìm kiếm cục bộ quanh vị trí gần nhất khi nhân vật đang bước đi (giảm ngưỡng nhẹ 0.10)
-        """
         if template is None:
             return None, None, 0.0
         th, tw = template.shape[:2]
@@ -1604,13 +1709,11 @@ class SacNuocBotApp:
         if th >= bh or tw >= bw:
             return None, None, 0.0
 
-        # 1. Khớp toàn ảnh mẫu
         res_full = cv2.matchTemplate(board_img, template, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res_full)
         best_cx = max_loc[0] + tw / 2.0
         best_cy = max_loc[1] + th / 2.0
 
-        # 2. Khớp phần lõi nhân vật (bỏ bớt viền nền gạch dễ đổi màu khi di chuyển)
         if tw >= 16 and th >= 16:
             mx = max(2, int(tw * 0.16))
             my = max(2, int(th * 0.16))
@@ -1625,7 +1728,6 @@ class SacNuocBotApp:
 
         eff_threshold = threshold
 
-        # 3. Nếu vừa mới thấy ở frame trước (< 0.5s), ưu tiên vùng bán kính 2.5 ô quanh vị trí cũ
         if max_val < threshold and last_valid is not None:
             _, prev_px, prev_t = last_valid
             if prev_px is not None and (time.time() - prev_t) <= 0.50:
@@ -1661,6 +1763,7 @@ class SacNuocBotApp:
         board_h = tile_h * SO_COT
 
         board_img = safe_crop_with_pad(client_bgr, ox, oy, board_w, board_h)
+        banner_present, banner_conf = self._detect_start_banner(board_img)
 
         thresh = self.threshold_var.get()
         p_off = self.player_offset_var.get()
@@ -1730,6 +1833,10 @@ class SacNuocBotApp:
 
         if p_pos and p_px:
             px_draw = (int(round(pad + p_px[0])), int(round(pad + p_px[1])))
+            # Vẽ thêm tâm ô hiện tại của nhân vật để dễ đối chiếu độ lệch
+            cell_cx = int(round(pad + (p_pos[0] - 0.5) * tile_w))
+            cell_cy = int(round(pad + (p_pos[1] - 0.5) * tile_h))
+            cv2.circle(vis, (cell_cx, cell_cy), 3, (255, 255, 0), -1)
             cv2.circle(vis, px_draw, 6, (0, 255, 0), -1)
             cv2.putText(
                 vis, f"ME H{p_pos[0]},C{p_pos[1]}",
@@ -1746,7 +1853,7 @@ class SacNuocBotApp:
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 255), 2,
             )
 
-        return vis, p_pos, p_px, b_pos, p_conf, b_conf, path, next_key
+        return vis, p_pos, p_px, b_pos, p_conf, b_conf, path, next_key, banner_present, banner_conf
 
     def _render_from_current_frame(self):
         src_bgr = None
@@ -1757,9 +1864,15 @@ class SacNuocBotApp:
         else:
             src_bgr = np.full((768, 1024, 3), 30, dtype=np.uint8)
 
-        vis, p_pos, _, b_pos, p_conf, b_conf, _, _ = self._analyze_client_frame(src_bgr)
+        vis, p_pos, _, b_pos, p_conf, b_conf, _, _, banner_present, banner_conf = self._analyze_client_frame(src_bgr)
         rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         self._draw_canvas_with_rulers(rgb_vis)
+
+        if banner_present:
+            self.lbl_banner_state.configure(text=f"● Thấy 'BẮT ĐẦU !!' ({int(banner_conf*100)}%)", fg="#e5c07b")
+        else:
+            self.lbl_banner_state.configure(text="● Đã vào trận", fg="#98c379")
+
         if p_pos:
             self.lbl_player_pos.configure(text=f"NV: Hàng {p_pos[0]} | Cột {p_pos[1]} ({int(p_conf*100)}%)")
         else:
@@ -1784,7 +1897,7 @@ class SacNuocBotApp:
                         pass
         self.root.after(160, self._idle_preview_loop)
 
-    # ================= ĐIỀU KHIỂN DI CHUYỂN LIÊN TỤC & CHỐNG DÍNH VẬT CẢN =================
+    # ================= ĐIỀU KHIỂN DI CHUYỂN CHUẨN XÁC TỪNG Ô =================
     def start_bot(self):
         if self.running:
             return
@@ -1802,6 +1915,12 @@ class SacNuocBotApp:
         self.freeze_bg_var.set(False)
         self.last_valid_player = None
         self.last_valid_bot = None
+
+        # Khởi tạo trạng thái đồng bộ chữ "BẮT ĐẦU !!"
+        self.start_banner_seen = False
+        self.match_move_unlocked = not self.wait_start_banner_var.get()
+        self.banner_unlock_at = 0.0
+
         if self.mode_var.get() == "auto_move":
             ensure_window_focused(win)
 
@@ -1861,7 +1980,10 @@ class SacNuocBotApp:
         return pos, foot_px, tile_w, tile_h
 
     def _align_to_cell_center(self, win, sct, cell, axis="both", max_time=0.22):
-        """Căn tâm ô nhanh bằng xung phím ngắn 18ms (không còn delay 100ms của pydirectinput)."""
+        """
+        Căn chân nhân vật vào đúng tâm ô hiện tại theo trục chỉ định ('x', 'y', hoặc 'both'),
+        khắc phục triệt để việc nhân vật đứng lệch nửa ô gây sai hướng đi và kẹt góc.
+        """
         start_t = time.time()
         while self.running and (time.time() - start_t < max_time):
             pos, foot_px, tile_w, tile_h = self._read_player_state(win, sct)
@@ -1874,24 +1996,24 @@ class SacNuocBotApp:
             dy = foot_px[1] - cy
 
             nudge_key = None
-            if axis in ("x", "both") and abs(dx) > tile_w * 0.16:
+            if axis in ("x", "both") and abs(dx) > tile_w * 0.13:
                 nudge_key = "left" if dx > 0 else "right"
-            elif axis in ("y", "both") and abs(dy) > tile_h * 0.16:
+            elif axis in ("y", "both") and abs(dy) > tile_h * 0.13:
                 nudge_key = "up" if dy > 0 else "down"
 
             if not nudge_key:
                 break
 
-            self._press_key_safely(nudge_key)
-            time.sleep(0.018)
-            self._release_key_safely(nudge_key)
-            time.sleep(0.015)
+            # Độ dài xung tỷ lệ với độ lệch pixel thực tế (14ms -> 38ms) để không bị nhích lố
+            err_ratio = (abs(dx) / tile_w) if nudge_key in ("left", "right") else (abs(dy) / tile_h)
+            pulse_s = max(0.014, min(0.038, err_ratio * 0.09))
 
-    def _has_crossed_cell_center(self, foot_px, target_cell, direction, tile_w, tile_h, tol_ratio=0.18):
-        """
-        Kiểm tra nhân vật đã tiến tới hoặc vừa vượt qua tâm ô mục tiêu theo hướng di chuyển chưa.
-        Dùng so sánh có hướng nên không bao giờ bị hụt nhịp nếu khung hình nhảy 5-8px.
-        """
+            self._press_key_safely(nudge_key)
+            time.sleep(pulse_s)
+            self._release_key_safely(nudge_key)
+            time.sleep(0.022)
+
+    def _has_crossed_cell_center(self, foot_px, target_cell, direction, tile_w, tile_h, tol_ratio=0.14):
         tx = (target_cell[0] - 0.5) * tile_w
         ty = (target_cell[1] - 0.5) * tile_h
         if direction == "right":
@@ -1903,6 +2025,38 @@ class SacNuocBotApp:
         if direction == "up":
             return foot_px[1] <= ty + tile_h * tol_ratio
         return False
+
+    def _step_one_cell_precisely(self, win, sct, start_cell, target_cell, direction):
+        """
+        Di chuyển từng ô một cách chính xác:
+        1. Căn trục vuông góc vào giữa đường để không chạm mép thùng.
+        2. Nhấn phím theo nhịp 'Nhịp(ms)' hoặc nhả ngay khi vừa chạm tâm ô mục tiêu (không chạy lố qua ô kế tiếp).
+        3. Tinh chỉnh nốt vài pixel nếu còn lệch tâm ô đích.
+        """
+        ensure_window_focused(win)
+        if self.center_align_var.get():
+            perp_axis = "y" if direction in ("left", "right") else "x"
+            self._align_to_cell_center(win, sct, start_cell, axis=perp_axis, max_time=0.18)
+
+        max_hold_s = max(0.06, min(0.45, self.step_pulse_ms_var.get() / 1000.0))
+        self._press_key_safely(direction)
+        t0 = time.time()
+        try:
+            while self.running and (time.time() - t0 < max_hold_s):
+                pos, foot_px, tile_w, tile_h = self._read_player_state(win, sct)
+                if pos == target_cell and foot_px is not None:
+                    if self._has_crossed_cell_center(foot_px, target_cell, direction, tile_w, tile_h, tol_ratio=0.14):
+                        break
+                time.sleep(0.012)
+        finally:
+            self._release_key_safely(direction)
+
+        # Chờ 25ms để nhân vật dừng hẳn quán tính rồi kiểm tra tọa độ thực tế
+        time.sleep(0.025)
+        pos_after, foot_after, tile_w, tile_h = self._read_player_state(win, sct)
+        if pos_after == target_cell and foot_after is not None and self.center_align_var.get():
+            move_axis = "x" if direction in ("left", "right") else "y"
+            self._align_to_cell_center(win, sct, target_cell, axis=move_axis, max_time=0.12)
 
     def _bot_loop(self):
         stuck_anchor_px = None
@@ -1923,8 +2077,41 @@ class SacNuocBotApp:
                 client_bgr = self._grab_client_bgr(win, sct)
                 self.last_client_bgr = client_bgr
                 ch, cw = client_bgr.shape[:2]
-                vis, p_pos, p_px, b_pos, p_conf, b_conf, path, next_key = self._analyze_client_frame(client_bgr)
+                (
+                    vis,
+                    p_pos,
+                    p_px,
+                    b_pos,
+                    p_conf,
+                    b_conf,
+                    path,
+                    next_key,
+                    banner_present,
+                    banner_conf,
+                ) = self._analyze_client_frame(client_bgr)
                 rgb_vis = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+
+                # Đồng bộ trạng thái chữ "BẮT ĐẦU !!" trước khi cho phép di chuyển
+                now = time.time()
+                if not self.wait_start_banner_var.get():
+                    self.match_move_unlocked = True
+                    match_txt = "Đã mở khóa di chuyển"
+                else:
+                    if banner_present:
+                        self.start_banner_seen = True
+                        self.match_move_unlocked = False
+                        self.banner_unlock_at = now + max(0.0, float(self.banner_delay_sec_var.get()))
+                        match_txt = "Đang hiện chữ 'BẮT ĐẦU !!' → Chờ mở khóa..."
+                    else:
+                        if not self.match_move_unlocked:
+                            if now >= self.banner_unlock_at:
+                                self.match_move_unlocked = True
+                                match_txt = "Đã vào trận! Bắt đầu di chuyển"
+                            else:
+                                rem = max(0.0, self.banner_unlock_at - now)
+                                match_txt = f"Chờ ổn định sau 'BẮT ĐẦU !!' ({rem:.2f}s)..."
+                        else:
+                            match_txt = "Đang trong trận"
 
                 with self.lock:
                     self.shared_state["game_found"] = True
@@ -1934,6 +2121,8 @@ class SacNuocBotApp:
                     self.shared_state["player_conf"] = p_conf
                     self.shared_state["bot_pos"] = b_pos
                     self.shared_state["bot_conf"] = b_conf
+                    self.shared_state["banner_conf"] = banner_conf
+                    self.shared_state["match_state_txt"] = match_txt
                     self.shared_state["path"] = path
                     self.shared_state["next_dir"] = next_key
                     self.shared_state["preview_rgb"] = rgb_vis
@@ -1941,6 +2130,13 @@ class SacNuocBotApp:
                 if self.mode_var.get() != "auto_move":
                     self._set_move_direction(None)
                     time.sleep(0.04)
+                    continue
+
+                if not self.match_move_unlocked:
+                    self._set_move_direction(None)
+                    with self.lock:
+                        self.shared_state["move_status"] = match_txt
+                    time.sleep(0.025)
                     continue
 
                 if not p_pos or not b_pos:
@@ -1955,7 +2151,7 @@ class SacNuocBotApp:
                     time.sleep(0.03)
                     continue
 
-                # 1. Đã tới vị trí Bot -> dừng di chuyển & thực hiện chuỗi phím
+                # 1. Đã tới vị trí Bot -> dừng di chuyển & bấm phím
                 if self._is_reached_bot(p_pos, b_pos):
                     self._set_move_direction(None)
                     stuck_anchor_px = None
@@ -1973,7 +2169,7 @@ class SacNuocBotApp:
                     time.sleep(0.04)
                     continue
 
-                # 2. Không tìm thấy đường đi (bị vật cản chặn kín)
+                # 2. Bị chặn kín đường
                 if len(path) < 2 or not next_key:
                     self._set_move_direction(None)
                     stuck_anchor_px = None
@@ -1982,19 +2178,35 @@ class SacNuocBotApp:
                     time.sleep(0.05)
                     continue
 
-                # 3. Di chuyển liên tục dọc hành lang, chỉ giảm tốc/căn tâm tại khúc cua 90 độ
-                ensure_window_focused(win)
-                _, _, tile_w, tile_h = self._get_grid_params()
                 target_cell = path[1]
 
-                # Kiểm tra xem tại target_cell có phải rẽ góc 90 độ không
+                # CHẾ ĐỘ A: DI CHUYỂN CHUẨN TỪNG Ô (Không bao giờ chạy lố ô hay lệch góc)
+                if self.step_mode_var.get() == "cell_by_cell":
+                    self._set_move_direction(None)
+                    with self.lock:
+                        self.shared_state["move_status"] = f"Bước chuẩn tới H{target_cell[0]},C{target_cell[1]}"
+                    self._step_one_cell_precisely(win, sct, p_pos, target_cell, next_key)
+
+                    # Kiểm tra nếu 2 lần bước liên tiếp không nhích được -> tự gỡ kẹt tâm ô
+                    _, new_px, _, _ = self._read_player_state(win, sct)
+                    if p_px is not None and new_px is not None:
+                        moved = abs(new_px[0] - p_px[0]) + abs(new_px[1] - p_px[1])
+                        if moved < 3.0:
+                            with self.lock:
+                                self.shared_state["move_status"] = f"Gỡ kẹt mép tại H{p_pos[0]},C{p_pos[1]}..."
+                            self._align_to_cell_center(win, sct, p_pos, axis="both", max_time=0.22)
+                    continue
+
+                # CHẾ ĐỘ B: CHẠY THẲNG LIÊN TỤC DỌC HÀNH LANG
+                ensure_window_focused(win)
+                _, _, tile_w, tile_h = self._get_grid_params()
+
                 is_turning_at_target = False
                 if len(path) >= 3:
                     dir_after_target = self._get_dir_key(path[1], path[2])
                     if dir_after_target and dir_after_target != next_key:
                         is_turning_at_target = True
 
-                # Khi đổi hướng mới, căn nhẹ trục vuông góc để không cạ mép thùng
                 if self.active_move_key != next_key:
                     self._set_move_direction(None)
                     if self.center_align_var.get():
@@ -2003,24 +2215,21 @@ class SacNuocBotApp:
                     stuck_anchor_px = p_px
                     stuck_anchor_t = time.time()
 
-                # Nếu đang tiến vào ô rẽ góc và đã chạm tâm ô đó -> nhả phím ngay để cua mượt
                 if (
                     is_turning_at_target
                     and self.active_move_key == next_key
                     and p_px is not None
-                    and self._has_crossed_cell_center(p_px, target_cell, next_key, tile_w, tile_h, tol_ratio=0.18)
+                    and self._has_crossed_cell_center(p_px, target_cell, next_key, tile_w, tile_h, tol_ratio=0.15)
                 ):
                     self._set_move_direction(None)
                     time.sleep(0.015)
                     continue
 
-                # Giữ phím di chuyển liên tục
                 self._set_move_direction(next_key)
                 with self.lock:
                     turn_note = " (chuẩn bị rẽ)" if is_turning_at_target else ""
                     self.shared_state["move_status"] = f"Đang đi tới H{target_cell[0]},C{target_cell[1]}{turn_note}"
 
-                # Kiểm tra kẹt vật cản (đứng yên > 0.32s dù đang giữ phím di chuyển)
                 now = time.time()
                 if p_px is not None:
                     if stuck_anchor_px is None:
@@ -2031,14 +2240,16 @@ class SacNuocBotApp:
                         if moved_px >= 3.0:
                             stuck_anchor_px = p_px
                             stuck_anchor_t = now
-                        elif (now - stuck_anchor_t) >= 0.32:
-                            # Gỡ kẹt: nhả phím, căn tâm ô hoặc lách nhẹ vuông góc rồi đi tiếp
+                        elif (now - stuck_anchor_t) >= 0.30:
                             self._set_move_direction(None)
                             with self.lock:
                                 self.shared_state["move_status"] = f"Tự gỡ kẹt góc tại H{p_pos[0]},C{p_pos[1]}..."
                             self._align_to_cell_center(win, sct, p_pos, axis="both", max_time=0.22)
-                            # Nếu căn tâm xong vẫn sát mép, nhích nhẹ 25ms theo trục vuông góc
-                            nudge = ("up" if stuck_recover_dir > 0 else "down") if next_key in ("left", "right") else ("left" if stuck_recover_dir > 0 else "right")
+                            nudge = (
+                                ("up" if stuck_recover_dir > 0 else "down")
+                                if next_key in ("left", "right")
+                                else ("left" if stuck_recover_dir > 0 else "right")
+                            )
                             stuck_recover_dir *= -1
                             self._press_key_safely(nudge)
                             time.sleep(0.025)
@@ -2072,6 +2283,11 @@ class SacNuocBotApp:
                 self.lbl_game_status.configure(
                     text="● Cửa sổ game đang bị thu nhỏ hoặc đã đóng!", fg="#e06c75"
                 )
+
+            self.lbl_banner_state.configure(
+                text=f"● {st['match_state_txt']}",
+                fg="#e5c07b" if "Chờ" in st["match_state_txt"] else "#98c379",
+            )
 
             p_pos = st["player_pos"]
             b_pos = st["bot_pos"]
