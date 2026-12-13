@@ -1631,32 +1631,49 @@ class SacNuocBotApp:
     def _detect_start_banner(self, board_img):
         """
         Phát hiện chữ 'BẮT ĐẦU !!' màu vàng viền nâu đậm ở giữa bàn cờ:
-        1. Nếu có file bat_dau.png thì so khớp mẫu trực tiếp.
-        2. Tự động nhận diện dải chữ vàng-cam đặc trưng của banner 'BẮT ĐẦU !!' ở vùng giữa bản đồ.
+        1. Nếu có file bat_dau.png: tự động co giãn theo tỷ lệ bàn cờ hiện tại + quét đa tỷ lệ (0.85x..1.15x)
+           để bắt dính cả khi chữ đang phóng to/thu nhỏ hoặc đổi độ phân giải cửa sổ.
+        2. Kết hợp nhận diện vùng chữ vàng-cam đặc trưng ở giữa bản đồ làm lớp dự phòng.
         """
         bh, bw = board_img.shape[:2]
-        if self.start_banner_tpl is not None:
-            th, tw = self.start_banner_tpl.shape[:2]
-            if th < bh and tw < bw:
-                res = cv2.matchTemplate(board_img, self.start_banner_tpl, cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, _ = cv2.minMaxLoc(res)
-                return (max_val >= 0.62), float(max_val)
+        best_tpl_score = 0.0
 
-        # Vùng giữa bàn cờ (Hàng 4..12, Cột 4..10) nơi chữ "BẮT ĐẦU !!" luôn xuất hiện
-        y1, y2 = int(bh * 0.28), int(bh * 0.72)
-        x1, x2 = int(bw * 0.18), int(bw * 0.82)
+        if self.start_banner_tpl is not None:
+            th0, tw0 = self.start_banner_tpl.shape[:2]
+            # Tỷ lệ chuẩn của chữ "BẮT ĐẦU !!" chiếm ~62% bề ngang bàn cờ
+            target_w = bw * 0.62
+            base_scale = target_w / max(1.0, float(tw0))
+            for mult in (0.90, 1.0, 1.10):
+                sc = base_scale * mult
+                nw = max(20, int(round(tw0 * sc)))
+                nh = max(12, int(round(th0 * sc)))
+                if nw < bw and nh < bh:
+                    resized_tpl = cv2.resize(self.start_banner_tpl, (nw, nh), interpolation=cv2.INTER_AREA)
+                    # Chỉ quét dải giữa bàn cờ (y: 25%..72%) để siêu nhanh (~1ms)
+                    ry1, ry2 = int(bh * 0.25), int(bh * 0.72)
+                    search_roi = board_img[ry1:ry2, :]
+                    if search_roi.shape[0] > nh and search_roi.shape[1] > nw:
+                        res = cv2.matchTemplate(search_roi, resized_tpl, cv2.TM_CCOEFF_NORMED)
+                        _, max_val, _, _ = cv2.minMaxLoc(res)
+                        if max_val > best_tpl_score:
+                            best_tpl_score = float(max_val)
+            if best_tpl_score >= 0.56:
+                return True, best_tpl_score
+
+        # Dự phòng: vùng giữa bàn cờ nơi chữ "BẮT ĐẦU !!" luôn xuất hiện
+        y1, y2 = int(bh * 0.30), int(bh * 0.66)
+        x1, x2 = int(bw * 0.16), int(bw * 0.84)
         roi = board_img[y1:y2, x1:x2]
         if roi.size == 0:
-            return False, 0.0
+            return False, best_tpl_score
 
         hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-        # Chữ "BẮT ĐẦU !!" có màu vàng rực (H: 18..34, S >= 165, V >= 210)
         yellow_mask = cv2.inRange(hsv, np.array([18, 165, 210]), np.array([34, 255, 255]))
         yellow_ratio = float(np.count_nonzero(yellow_mask)) / float(yellow_mask.size)
 
-        # Trên bàn cờ bình thường chữ vàng chiếm < 2%; khi có banner "BẮT ĐẦU !!" chiếm ~ 6% - 18%
-        is_present = yellow_ratio >= 0.045
-        return is_present, round(min(1.0, yellow_ratio / 0.10), 2)
+        is_present = yellow_ratio >= 0.048
+        score = max(best_tpl_score, round(min(1.0, yellow_ratio / 0.11), 2))
+        return is_present, score
 
     # ================= TÌM ĐƯỜNG THÔNG MINH TRÁNH VẬT CẢN & ÍT GÓC CUA =================
     def _find_safe_path(self, grid, start, goal):
